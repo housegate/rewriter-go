@@ -508,22 +508,30 @@ func TestOpaqueInsertQueryRefusesBareTableQueries(t *testing.T) {
 	}
 }
 
-// ClickHouse reads `/*+ … */` as a comment; tokenizeRaw drops Polyglot's HINT
-// token so it separates nothing ClickHouse sees as adjacent.
-func TestTokenizeRawDropsHintComments(t *testing.T) {
+// ClickHouse reads `/*+ … */` as a block comment, which nests; Polyglot's HINT
+// ends at the first `*/`. tokenizeRaw refuses every HINT, so no scanner reads
+// a token stream that has fallen out of step with ClickHouse's.
+func TestTokenizeRawRefusesHintComments(t *testing.T) {
 	e := newTestEngine(t)
-	toks, err := tokenizeRaw(e, "a = phys /*+ x */ . secret")
-	if err != nil {
-		t.Fatal(err)
+	for _, sql := range []string{
+		"a = phys /*+ x */ . secret",
+		"a = /*+ /* */ '*/ (SELECT 1) --'",
+		"a = /*+/*/ '*/ (SELECT 1) --'",
+		"SELECT /*+ x */ 1",
+	} {
+		if _, err := tokenizeRaw(e, sql); err == nil {
+			t.Errorf("tokenizeRaw(%q) accepted a HINT", sql)
+		}
 	}
-	var types []string
-	for _, tok := range toks {
-		types = append(types, tok.TokenType)
+	for _, sql := range []string{"SELECT /* x */ 1", "SELECT /* /* */ */ 1", "SELECT '/*+ x */'"} {
+		if _, err := tokenizeRaw(e, sql); err != nil {
+			t.Errorf("tokenizeRaw(%q): %v", sql, err)
+		}
 	}
-	if got := strings.Join(types, " "); got != "VAR EQ VAR DOT VAR" {
-		t.Fatalf("tokens = %s", got)
+	if _, ok := OpaqueTextDatabases(e, "UPDATE a = 1 WHERE phys /*+ x */ . secret = 1"); ok {
+		t.Fatal("OpaqueTextDatabases read past a HINT")
 	}
-	if dbs, ok := OpaqueTextDatabases(e, "UPDATE a = 1 WHERE phys /*+ x */ . secret = 1"); !ok || len(dbs) != 1 || dbs[0] != "phys" {
-		t.Fatalf("OpaqueTextDatabases = %v, %v", dbs, ok)
+	if !OpaqueTextIsUngoverned(e, "UPDATE a = /*+ /* */ '*/ (SELECT 1) --'") {
+		t.Fatal("OpaqueTextIsUngoverned admitted a HINT")
 	}
 }

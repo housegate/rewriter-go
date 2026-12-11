@@ -1130,17 +1130,18 @@ func tokenizeRaw(e Engine, sql string) ([]rawToken, error) {
 	if err := json.Unmarshal(toksAST, &toks); err != nil {
 		return nil, fmt.Errorf("engine: decode tokens: %w", err)
 	}
-	// ClickHouse reads `/*+ … */` as an ordinary block comment; Polyglot
-	// emits it as a HINT token, which would separate tokens ClickHouse sees
-	// as adjacent (`(/*+ c */ TABLE t)`, `phys /*+ c */ . t`). Drop it like
-	// any other comment.
-	kept := toks[:0]
+	// ClickHouse has no hint syntax: `/*+ … */` is an ordinary block
+	// comment, and ClickHouse block comments nest, while Polyglot lexes a
+	// HINT that ends at the first `*/`. `/*+ /* */ '*/ (SELECT …) --'` is a
+	// comment then a query to ClickHouse and a hint then a string to
+	// Polyglot, so no token stream read past a HINT can be trusted; keeping
+	// the token instead split names ClickHouse sees as adjacent. Every HINT
+	// is refused (review rounds 2 and 3 of F-47cde5eb25).
 	for _, tok := range toks {
-		if tok.TokenType != "HINT" {
-			kept = append(kept, tok)
+		if tok.TokenType == "HINT" {
+			return nil, fmt.Errorf("engine: tokenize: a /*+ comment is not accepted")
 		}
 	}
-	toks = kept
 	cursor := newTokenStream(sql)
 	for i := range toks {
 		start, end, ok := cursor.byteRange(toks[i].Span.Start, toks[i].Span.End)
@@ -1375,6 +1376,10 @@ func scanTableRefs(toks []rawToken, sub CommandSub) ([]tableRefSpan, bool) {
 		}
 		return []tableRefSpan{span}, true
 	case CmdBareReject:
+		// DETACH / OPTIMIZE TABLE IF EXISTS t: report t, not IF.
+		if start+1 < len(toks) && unquotedWord(toks[start], "IF") && unquotedWord(toks[start+1], "EXISTS") {
+			start += 2
+		}
 		for i := start; i < len(toks); i++ {
 			if span, _, ok := parseRawTableName(toks, i); ok {
 				return []tableRefSpan{span}, true
