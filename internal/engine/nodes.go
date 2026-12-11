@@ -1193,9 +1193,13 @@ type readSourceVisitor struct {
 //     nested scope. An identifier value (`WITH "other.secret" AS c`,
 //     `WITH w AS c`) binds nothing: ClickHouse reads a table through it, so
 //     declareCTEBinding leaves it out and lets it shadow an enclosing binding;
-//   - projection: a projection alias binds an IN operand as an expression
-//     only in its own SELECT. In a nested SELECT the old analyzer reads the
-//     table of that name, so it is never inherited.
+//   - projection: a projection alias whose value is provably not a table
+//     reference binds an IN operand as an expression only in its own SELECT,
+//     outside its own defining expression and outside the FROM / JOIN
+//     clauses. In a nested SELECT the old analyzer reads the table of that
+//     name, so it is never inherited. An identifier-valued projection alias
+//     binds nothing and shadows an enclosing binding of its name, like an
+//     identifier-valued WITH alias.
 //
 // A table-source alias (FROM / JOIN table, subquery or table function) binds
 // nothing here: in an enclosing SELECT both analyzers read the table of that
@@ -1633,19 +1637,31 @@ func walkReadQuery(node any, parent readSourceScope, visitor readSourceVisitor) 
 }
 
 func walkSelectObjects(selectNode map[string]any, parent readSourceScope, visitor readSourceVisitor) error {
-	scope, err := walkWithObjects(selectNode["with"], parent, visitor)
+	// ClickHouse builds a SELECT's alias map from all of its clauses before it
+	// resolves names in its WITH, so the SELECT's shadows already apply there
+	// (`WITH (x IN c) AS e SELECT other_phys.secret AS c, e …`).
+	var shadows map[string]bool
+	if !parent.unbound {
+		_, shadows = selectAliasSets(selectNode, parent.storedView)
+	}
+	scope, err := walkWithObjectsShadowed(selectNode["with"], withoutBindings(parent, shadows), visitor, shadows)
 	if err != nil {
 		return err
 	}
 	scope = selectAliasScope(selectNode, scope)
 
-	if err := walkExpression(selectNode["expressions"], scope, visitor); err != nil {
+	if err := walkProjectionExpressions(selectNode["expressions"], scope, visitor); err != nil {
 		return err
 	}
-	if err := walkTableSource(selectNode["from"], scope, visitor); err != nil {
+	// A projection alias binds no IN operand in a FROM / JOIN source or a
+	// JOIN condition: an operand there is a table like any other, which
+	// fails safe (see readSourceScope.projection).
+	sourceScope := scope
+	sourceScope.projection = nil
+	if err := walkTableSource(selectNode["from"], sourceScope, visitor); err != nil {
 		return err
 	}
-	if err := walkJoinObjects(selectNode["joins"], scope, visitor); err != nil {
+	if err := walkJoinObjects(selectNode["joins"], sourceScope, visitor); err != nil {
 		return err
 	}
 	if err := walkExpression(selectNode["lateral_views"], scope, visitor); err != nil {
@@ -1702,7 +1718,15 @@ func walkSelectObjects(selectNode map[string]any, parent readSourceScope, visito
 }
 
 func walkSetObjects(setNode map[string]any, parent readSourceScope, visitor readSourceVisitor) error {
-	scope, err := walkWithObjects(setNode["with"], parent, visitor)
+	// Polyglot attaches a leading WITH to the set node; ClickHouse attaches
+	// it to the first arm. Every arm's shadows apply to it (fail-safe: an
+	// operand they shadow is a table).
+	var shadows map[string]bool
+	if setNode["with"] != nil && !parent.unbound {
+		shadows = map[string]bool{}
+		collectSetArmShadows(setNode, parent.storedView, shadows)
+	}
+	scope, err := walkWithObjectsShadowed(setNode["with"], withoutBindings(parent, shadows), visitor, shadows)
 	if err != nil {
 		return err
 	}
@@ -1727,6 +1751,16 @@ func walkSetObjects(setNode map[string]any, parent readSourceScope, visitor read
 }
 
 func walkWithObjects(withNode any, parent readSourceScope, visitor readSourceVisitor) (readSourceScope, error) {
+	return walkWithObjectsShadowed(withNode, parent, visitor, nil)
+}
+
+// walkWithObjectsShadowed walks a WITH clause. A name in shadows (the
+// enclosing SELECT's aliases that bind nothing), or aliased by an `expr AS
+// name` nested in any of this WITH's expression values, binds nothing here and
+// is removed from every enclosing binding before any value is walked: in
+// `WITH 1 AS c, identity(other_phys.secret AS c) AS d, (x IN c) AS e`
+// ClickHouse resolves c through the nested alias.
+func walkWithObjectsShadowed(withNode any, parent readSourceScope, visitor readSourceVisitor, shadows map[string]bool) (readSourceScope, error) {
 	if wrapped, ok := withNode.(map[string]any); ok {
 		if body, exists := wrapped["with"].(map[string]any); exists {
 			withNode = body
@@ -1744,11 +1778,29 @@ func walkWithObjects(withNode any, parent readSourceScope, visitor readSourceVis
 		storedView: parent.storedView,
 		unbound:    parent.unbound,
 	}
+	shadowed := cloneReadSourceNames(shadows, 0)
+	if !scope.unbound {
+		for _, raw := range ctes {
+			cte, _ := raw.(map[string]any)
+			collectExpressionAliases(cte["this"], shadowed)
+		}
+	}
+	for name := range shadowed {
+		delete(scope.aliases, name)
+		delete(scope.ctes, name)
+	}
+	declare := func(cte map[string]any) {
+		declareCTEBinding(scope, cte)
+		if name := concreteIdentifierName(cte["alias"]); shadowed[name] {
+			delete(scope.aliases, name)
+			delete(scope.ctes, name)
+		}
+	}
 	recursive, _ := with["recursive"].(bool)
 	if recursive {
 		for _, raw := range ctes {
 			cte, _ := raw.(map[string]any)
-			declareCTEBinding(scope, cte)
+			declare(cte)
 		}
 	}
 	for _, raw := range ctes {
@@ -1757,7 +1809,7 @@ func walkWithObjects(withNode any, parent readSourceScope, visitor readSourceVis
 			return scope, err
 		}
 		if !recursive {
-			declareCTEBinding(scope, cte)
+			declare(cte)
 		}
 		if err := rejectUnknownReadFields(cte, fields(
 			"alias", "this", "columns", "materialized", "key_expressions",
@@ -2067,23 +2119,185 @@ func selectAliasScope(selectNode map[string]any, parent readSourceScope) readSou
 		return parent
 	}
 	projection := make(map[string]bool)
-	if !parent.storedView {
-		// In a stored view body no projection alias binds an IN operand.
-		collectProjectionAliases(selectNode["expressions"], projection)
+	binds, shadows := selectAliasSets(selectNode, parent.storedView)
+	for name := range binds {
+		projection[name] = true
 	}
+	// A shadow binds nothing and removes every enclosing binding of its
+	// name, like an identifier-valued WITH alias (declareCTEBinding).
+	parent = withoutBindings(parent, shadows)
 	parent.projection = projection
 	return parent
 }
 
-func collectProjectionAliases(node any, aliases map[string]bool) {
+// selectAliasSets splits a SELECT's aliases into the projection aliases that
+// bind an IN operand as an expression and the shadows that bind nothing:
+//   - an identifier-valued projection alias (collectProjectionAliases);
+//   - an `expr AS c` nested anywhere in the SELECT's clauses (a call
+//     argument, an array element, WHERE, a WITH value, a JOIN condition),
+//     which is in the same alias scope, so `WITH 1 AS c SELECT
+//     identity(other_phys.secret AS c) … WHERE x IN c` reads a table through
+//     c and the operand is rewritten as one (fail-safe);
+//   - in a stored view body, every projection alias: none binds an IN
+//     operand there, and ClickHouse reads the table named after it.
+func selectAliasSets(selectNode map[string]any, storedView bool) (binds, shadows map[string]bool) {
+	binds, shadows = collectProjectionAliases(selectNode["expressions"])
+	collectNestedAliases(selectNode, shadows)
+	for name := range binds {
+		if storedView {
+			shadows[name] = true
+		}
+		if shadows[name] {
+			delete(binds, name)
+		}
+	}
+	return binds, shadows
+}
+
+// collectSetArmShadows adds every arm's selectAliasSets shadows under a set
+// operation.
+func collectSetArmShadows(node any, storedView bool, out map[string]bool) {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	if selectNode, ok := m[NodeSelect].(map[string]any); ok {
+		_, shadows := selectAliasSets(selectNode, storedView)
+		for name := range shadows {
+			out[name] = true
+		}
+		return
+	}
+	for _, key := range []string{NodeUnion, NodeIntersect, NodeExcept} {
+		if setNode, ok := m[key].(map[string]any); ok {
+			collectSetArmShadows(setNode, storedView, out)
+			return
+		}
+	}
+	for _, key := range []string{"left", "right", "this"} {
+		collectSetArmShadows(m[key], storedView, out)
+	}
+	for _, key := range []string{"subquery", "paren"} {
+		collectSetArmShadows(m[key], storedView, out)
+	}
+}
+
+// withoutBindings returns scope with names removed from its WITH aliases and
+// CTEs (cloned, so the caller's maps are untouched).
+func withoutBindings(scope readSourceScope, names map[string]bool) readSourceScope {
+	if len(names) == 0 {
+		return scope
+	}
+	scope.aliases = cloneReadSourceNames(scope.aliases, 0)
+	scope.ctes = cloneReadSourceNames(scope.ctes, 0)
+	for name := range names {
+		delete(scope.aliases, name)
+		delete(scope.ctes, name)
+	}
+	return scope
+}
+
+// collectProjectionAliases splits a SELECT list's aliases. One whose value is
+// provably not a table reference (withValueIsNotTableReference) binds an IN
+// operand of its name as an expression. Any other (an identifier, quoted or
+// qualified, or a chain through another alias) binds nothing: ClickHouse
+// resolves `a IN c` through `x.secret AS c` to the table x.secret names, so
+// treating it as a binding forwarded the operand unrewritten into another
+// tenant's, a protected or an SI physical table (F-dc1c854895, X-f1aeaa35be).
+// A name aliased both ways is a shadow only.
+func collectProjectionAliases(node any) (binds, shadows map[string]bool) {
+	binds, shadows = map[string]bool{}, map[string]bool{}
 	expressions, _ := node.([]any)
 	for _, raw := range expressions {
 		expression, _ := raw.(map[string]any)
 		alias, _ := expression["alias"].(map[string]any)
-		if name := concreteIdentifierName(alias["alias"]); name != "" {
-			aliases[name] = true
+		name := concreteIdentifierName(alias["alias"])
+		if name == "" {
+			continue
+		}
+		if withValueIsNotTableReference(alias["this"]) {
+			binds[name] = true
+		} else {
+			shadows[name] = true
 		}
 	}
+	for name := range shadows {
+		delete(binds, name)
+	}
+	return binds, shadows
+}
+
+// collectNestedAliases records the name of every expression alias (`expr AS
+// name`) inside node except a top-level projection alias of the SELECT list
+// itself, without entering a nested query (whose aliases are its own).
+func collectNestedAliases(node any, out map[string]bool) {
+	selectNode, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	for key, child := range selectNode {
+		if key != "expressions" {
+			collectExpressionAliases(child, out)
+			continue
+		}
+		expressions, _ := child.([]any)
+		for _, raw := range expressions {
+			expression, _ := raw.(map[string]any)
+			if alias, ok := expression["alias"].(map[string]any); ok && len(expression) == 1 {
+				collectExpressionAliases(alias["this"], out)
+				continue
+			}
+			collectExpressionAliases(raw, out)
+		}
+	}
+}
+
+func collectExpressionAliases(node any, out map[string]bool) {
+	switch n := node.(type) {
+	case []any:
+		for _, child := range n {
+			collectExpressionAliases(child, out)
+		}
+	case map[string]any:
+		for _, key := range []string{NodeSelect, NodeUnion, NodeIntersect, NodeExcept, "subquery"} {
+			if _, ok := n[key].(map[string]any); ok {
+				return
+			}
+		}
+		if alias, ok := n["alias"].(map[string]any); ok {
+			if _, expression := alias["this"]; expression {
+				if name := concreteIdentifierName(alias["alias"]); name != "" {
+					out[name] = true
+				}
+			}
+		}
+		for _, child := range n {
+			collectExpressionAliases(child, out)
+		}
+	}
+}
+
+// walkProjectionExpressions walks a SELECT list. A projection alias does not
+// bind inside its own defining expression: `(a IN c) AS c` reads the table
+// c there, which fails safe.
+func walkProjectionExpressions(node any, scope readSourceScope, visitor readSourceVisitor) error {
+	expressions, ok := node.([]any)
+	if !ok || len(scope.projection) == 0 {
+		return walkExpression(node, scope, visitor)
+	}
+	for _, raw := range expressions {
+		own := scope
+		expression, _ := raw.(map[string]any)
+		alias, _ := expression["alias"].(map[string]any)
+		if name := concreteIdentifierName(alias["alias"]); name != "" && scope.projection[name] {
+			own.projection = cloneReadSourceNames(scope.projection, 0)
+			delete(own.projection, name)
+		}
+		if err := walkExpression(raw, own, visitor); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // walkTableSource is the only source-role entry point. It may emit recognized
@@ -2314,9 +2528,34 @@ func walkExpression(node any, scope readSourceScope, visitor readSourceVisitor) 
 		case "like", "i_like":
 			return walkExpressionFields(body, scope, visitor, kind, "left", "right", "escape")
 		case "cast", "try_cast", "safe_cast":
-			return walkExpressionFields(body, scope, visitor, kind, "this", "format", "default")
+			// The target type is not an expression and holds no table
+			// position: an Identifier parameter there names a type. It is
+			// still refused if it carries a query or a table read.
+			if containsTableReadNode(body["to"]) {
+				return fmt.Errorf("engine: ordered object walk: unmodeled %s field %q contains a read object", kind, "to")
+			}
+			rest := make(map[string]any, len(body))
+			for key, value := range body {
+				if key != "to" {
+					rest[key] = value
+				}
+			}
+			return walkExpressionFields(rest, scope, visitor, kind, "this", "format", "default")
 		case "values":
 			return walkExpressionFields(body, scope, visitor, kind, "rows", "expressions")
+		case "str_position":
+			// POSITION(haystack, needle[, start]) / locate.
+			return walkExpressionFields(body, scope, visitor, kind, "this", "substr", "position", "occurrence")
+		case "rand":
+			return walkExpressionFields(body, scope, visitor, kind, "seed", "lower", "upper")
+		case "parameter", "column":
+			// A query parameter or a column reference is a leaf (a column
+			// may carry a name Polyglot flattened from `db.{p:Identifier}`).
+			// One in a table position is decoded by the IN / table decoders
+			// (T2), and an Identifier parameter anywhere else is refused by
+			// finalize (HasIdentifierParameter). Inside an unmodelled carrier
+			// containsReadBearingNode still counts it.
+			return nil
 		}
 		if binaryExpressionKind(kind) {
 			return walkExpressionFields(body, scope, visitor, kind, "left", "right")
@@ -2840,17 +3079,37 @@ func fields(keys ...string) map[string]bool {
 	return out
 }
 
+// containsReadBearingNode reports whether an unmodelled subtree holds anything
+// that reads a table or binds one at execution time: a query, a table node, a
+// recognized table-reading function, an IN, an Identifier query parameter
+// (bare, or flattened into a qualified name as `db.{p: Identifier}`), or a
+// callable IN over one. An unmodelled carrier holding any of them is refused,
+// so no table position the walk cannot see is forwarded (F-fde89b21c0).
 func containsReadBearingNode(node any) bool {
+	return readBearing(node, true)
+}
+
+// containsTableReadNode is containsReadBearingNode without the Identifier
+// parameter rule, for a subtree that is a data type rather than an
+// expression (a CAST target type).
+func containsTableReadNode(node any) bool {
+	return readBearing(node, false)
+}
+
+func readBearing(node any, parameters bool) bool {
 	switch n := node.(type) {
 	case []any:
 		for _, child := range n {
-			if containsReadBearingNode(child) {
+			if readBearing(child, parameters) {
 				return true
 			}
 		}
 	case map[string]any:
 		if opaqueSubquery(n) {
 			return false
+		}
+		if parameters && identifierParameterNode(n) {
+			return true
 		}
 		for _, key := range []string{NodeSelect, NodeUnion, NodeIntersect, NodeExcept} {
 			if _, ok := n[key].(map[string]any); ok {
@@ -2876,9 +3135,15 @@ func containsReadBearingNode(node any) bool {
 			if _, recognized := decodeNamespaceFunctionRefDetail(function); recognized {
 				return true
 			}
+			args, _ := function["args"].([]any)
+			if _, ok := canonicalCallableInName(functionName(function)); ok && len(args) == 2 {
+				if kind, _ := decodeInOperand(args[1], false); kind != inOperandValue {
+					return true
+				}
+			}
 		}
 		for _, child := range n {
-			if containsReadBearingNode(child) {
+			if readBearing(child, parameters) {
 				return true
 			}
 		}
@@ -2971,6 +3236,23 @@ func tableFunctionArgValue(arg any) (string, namespaceValueOrigin, bool) {
 		return name, namespaceValueIdentifier, true
 	}
 	return "", namespaceValueUnknown, false
+}
+
+// identifierParameterNode reports an Identifier-typed query parameter node
+// (`{p:Identifier}`), a name Polyglot flattened from a qualified
+// `db.{p:Identifier}`, or a node already marked as one. A value parameter
+// (`{p:String}`) is not one.
+func identifierParameterNode(m map[string]any) bool {
+	if opaque, _ := m[opaqueIdentifierParameterKey].(bool); opaque {
+		return true
+	}
+	if p, ok := m["parameter"].(map[string]any); ok {
+		return p["expression"] == "Identifier"
+	}
+	if _, parameter := m["parameter"]; parameter {
+		return false
+	}
+	return unresolvedIdentifierNode(m)
 }
 
 // Polyglot preserves a fully dynamic {x:Identifier} as a parameter node, but

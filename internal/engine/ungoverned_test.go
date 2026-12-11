@@ -409,3 +409,129 @@ func TestDeclaredTypeTexts(t *testing.T) {
 		}
 	}
 }
+
+// `(TABLE …)` reads a whole table and `(EXPLAIN …)` runs viewExplain, neither
+// with a SELECT keyword (F-47cde5eb25, X-b5a3ae44e1); a SELECT inside an opaque
+// INSERT's VALUES rows is a query the rewrite never reaches.
+func TestOpaqueScannersRefuseTableAndExplainSubqueries(t *testing.T) {
+	e := newTestEngine(t)
+	for _, text := range []string{
+		"UPDATE a = (TABLE other_db.secret) WHERE 1",
+		"UPDATE a = ( /* c */ table secret) WHERE 1",
+		"DELETE WHERE a = (EXPLAIN AST SELECT 1)",
+	} {
+		if !OpaqueTextIsUngoverned(e, text) {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = false", text)
+		}
+	}
+	for _, text := range []string{
+		"SETTINGS max_threads = 1 VALUES ((TABLE secret_tbl))",
+		"SETTINGS max_threads = 1 SELECT (EXPLAIN PLAN SELECT 1)",
+		"SETTINGS max_threads = 1 VALUES ((SELECT 1))",
+	} {
+		if !OpaqueInsertQueryIsUngoverned(e, text) {
+			t.Errorf("OpaqueInsertQueryIsUngoverned(%q) = false", text)
+		}
+	}
+	for _, text := range []string{"SETTINGS max_threads = 1 VALUES (1), ('(TABLE x)')", "SETTINGS max_threads = 1 SELECT 1, `table`"} {
+		if OpaqueInsertQueryIsUngoverned(e, text) {
+			t.Errorf("OpaqueInsertQueryIsUngoverned(%q) = true", text)
+		}
+	}
+	for _, sql := range []string{
+		"SHOW COLUMNS FROM db1.o WHERE name = (TABLE secret_tbl)",
+		"SHOW DICTIONARIES FROM db1 WHERE name = (EXPLAIN AST SHOW TABLES)",
+	} {
+		info, err := ParseDBLevel(e, sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ShowBodyIsUngoverned(e, info, sql) {
+			t.Errorf("ShowBodyIsUngoverned(%q) = false", sql)
+		}
+	}
+}
+
+func TestOpaqueParenTableForms(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"UPDATE a = (TABLE secret) WHERE 1":                  true,
+		"UPDATE a = (TABLE db.secret) WHERE 1":               true,
+		"UPDATE a = (TABLE `db2.x`) WHERE 1":                 true,
+		"UPDATE a = (TABLE in) WHERE 1":                      true,
+		"UPDATE a = (TABLE not.x) WHERE 1":                   true,
+		"UPDATE a = (TABLE order) WHERE 1":                   true,
+		"UPDATE a = (table IN (1, 2)) WHERE 1":               false,
+		"UPDATE a = (table NOT IN (1, 2)) WHERE 1":           false,
+		"UPDATE a = (table) WHERE 1":                         false,
+		"UPDATE a = (table = 1) WHERE 1":                     false,
+		"UPDATE a = (`table` AS x) WHERE 1":                  false,
+		"UPDATE a = ('(TABLE x)') WHERE 1":                   false,
+		"UPDATE a = (EXPLAIN AST SELECT 1) WHERE 1":          true,
+		"UPDATE a = (TABLE 2024_secrets) WHERE 1":            true,
+		"UPDATE a = (TABLE 1db.secret) WHERE 1":              true,
+		"UPDATE a = (TABLE mod FINAL) WHERE 1":               true,
+		"UPDATE a = (TABLE in SETTINGS max_threads = 1)":     true,
+		"UPDATE a = (/*+ c */ TABLE secret) WHERE 1":         true,
+		"UPDATE a = (/*+ c */ EXPLAIN AST SELECT 1) WHERE 1": true,
+		"MODIFY QUERY TABLE secret":                          true,
+		"MODIFY QUERY SELECT 1":                              true,
+		"UPDATE a = (table mod 2) WHERE 1":                   false,
+		"UPDATE a = (table IN NULL) WHERE 1":                 false,
+		"UPDATE a = (table NOT IN (1)) WHERE 1":              false,
+		"UPDATE a = (TABLE `in`) WHERE 1":                    true,
+		"UPDATE a = (table `in`(42, (1, 2))) WHERE 1":        false,
+	} {
+		if got := OpaqueTextIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// A bare TABLE query, EXPLAIN or set operation in opaque INSERT text reads a
+// table the rewrite never reaches (review round 2 of F-47cde5eb25).
+func TestOpaqueInsertQueryRefusesBareTableQueries(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"SETTINGS max_threads = 1 TABLE `db2.secrets`":                      true,
+		"SETTINGS max_threads = 1 SELECT 1 WHERE 0 UNION ALL TABLE secrets": true,
+		"SETTINGS max_threads = 1 SELECT 1 INTERSECT SELECT 1":              true,
+		"SETTINGS max_threads = 1 EXPLAIN AST SELECT 1":                     true,
+		"SETTINGS max_threads = 1 VALUES ((TABLE 2024_secrets))":            true,
+		"SETTINGS max_threads = 1 VALUES (table IN (1, 2))":                 false,
+		"SETTINGS max_threads = 1 VALUES (1), (2)":                          false,
+		"SETTINGS max_threads = 1 SELECT 1":                                 false,
+	} {
+		if got := OpaqueInsertQueryIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueInsertQueryIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// ClickHouse reads `/*+ … */` as a block comment, which nests; Polyglot's HINT
+// ends at the first `*/`. tokenizeRaw refuses every HINT, so no scanner reads
+// a token stream that has fallen out of step with ClickHouse's.
+func TestTokenizeRawRefusesHintComments(t *testing.T) {
+	e := newTestEngine(t)
+	for _, sql := range []string{
+		"a = phys /*+ x */ . secret",
+		"a = /*+ /* */ '*/ (SELECT 1) --'",
+		"a = /*+/*/ '*/ (SELECT 1) --'",
+		"SELECT /*+ x */ 1",
+	} {
+		if _, err := tokenizeRaw(e, sql); err == nil {
+			t.Errorf("tokenizeRaw(%q) accepted a HINT", sql)
+		}
+	}
+	for _, sql := range []string{"SELECT /* x */ 1", "SELECT /* /* */ */ 1", "SELECT '/*+ x */'"} {
+		if _, err := tokenizeRaw(e, sql); err != nil {
+			t.Errorf("tokenizeRaw(%q): %v", sql, err)
+		}
+	}
+	if _, ok := OpaqueTextDatabases(e, "UPDATE a = 1 WHERE phys /*+ x */ . secret = 1"); ok {
+		t.Fatal("OpaqueTextDatabases read past a HINT")
+	}
+	if !OpaqueTextIsUngoverned(e, "UPDATE a = /*+ /* */ '*/ (SELECT 1) --'") {
+		t.Fatal("OpaqueTextIsUngoverned admitted a HINT")
+	}
+}

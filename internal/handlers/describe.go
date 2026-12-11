@@ -63,6 +63,20 @@ func RewriteDescribe(e engine.Engine, ast engine.AST, sql string, opts []*pb.Rew
 		rejectUnsupported(resp, msg)
 		return resp, true, nil
 	}
+	if sel.Mode == nameresolve.ModeDynamic && t.Shape == engine.ObjectTargetCall && !engine.DescribeCallTargetIsLiteral(e, sql) {
+		// Spec 2026-09-26 T7: a table-function target is forwarded verbatim,
+		// so ClickHouse evaluates its arguments as written. A query-bodied
+		// function (`view`(SELECT …)) or any argument other than one literal
+		// (a scalar subquery inside url() / numbers(), an expression, an
+		// identifier) would read tables no rewrite reached (F-a3b3d97749,
+		// F-479795a9d2).
+		msg := engine.UnsupportedStatementMessage
+		if nameresolve.StorageIntegritySurfaceActive(sel.Dynamic) {
+			msg = nameresolve.StorageIntegrityUnmodelledMessage
+		}
+		rejectUnsupported(resp, msg)
+		return resp, true, nil
+	}
 	if sel.Mode == nameresolve.ModeDynamic {
 		if t.ObjType == "DATABASE" && nameresolve.IsStorageIntegrityPhysicalDatabase(t.Table, sel.Dynamic) {
 			recordAccessedDatabase(resp, t.Table, sel.Dynamic)

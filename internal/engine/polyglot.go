@@ -32,7 +32,7 @@ func NewPolyglot(libPath string) (Engine, error) {
 }
 
 func (e *polyglotEngine) ParseOne(sql string) (AST, error) {
-	if exceedsNestingDepth(sql, maxParseDepth) {
+	if e.exceedsNestingDepth(sql, dialect) {
 		return nil, fmt.Errorf("engine: parse: input bracket nesting exceeds limit %d", maxParseDepth)
 	}
 	ast, err := e.parseStatement(sql)
@@ -82,7 +82,7 @@ func (e *polyglotEngine) parseStatement(sql string) (AST, error) {
 }
 
 func (e *polyglotEngine) ParseGeneric(sql string) (AST, error) {
-	if exceedsNestingDepth(sql, maxParseDepth) {
+	if e.exceedsNestingDepth(sql, "generic") {
 		return nil, fmt.Errorf("engine: parse(generic): input bracket nesting exceeds limit %d", maxParseDepth)
 	}
 	ast, err := e.c.ParseOne(sql, "generic")
@@ -143,6 +143,11 @@ func (e *polyglotEngine) Tokenize(sql string) (AST, error) {
 }
 
 func (e *polyglotEngine) DiffSQL(sql1, sql2 string) (AST, error) {
+	// Diff parses both statements in the FFI, so it takes the same nesting
+	// guard as ParseOne.
+	if e.exceedsNestingDepth(sql1, dialect) || e.exceedsNestingDepth(sql2, dialect) {
+		return nil, fmt.Errorf("engine: diff: input bracket nesting exceeds limit %d", maxParseDepth)
+	}
 	out, err := e.c.Diff(sql1, sql2, dialect)
 	if err != nil {
 		// Two streamed `INSERT … FORMAT Values` statements that name the

@@ -283,7 +283,7 @@ func AnalyzeSnapshot(e Engine, sql string, opts SnapshotOptions) (*SnapshotPlan,
 	}
 	// Token/AST fidelity is checked before any normalization or replacement. The
 	// parsed numeric string must match the original lexer spelling without floats.
-	tokens, err := e.Tokenize(sql)
+	tokens, err := tokenizeRaw(e, sql)
 	if err != nil {
 		return nil, snapshotStatement
 	}

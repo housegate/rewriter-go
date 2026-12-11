@@ -393,7 +393,9 @@ func OpaqueTextQualifiedNames(e Engine, text string) (names []TableTarget, ok bo
 func qualifiedNameRuns(toks []rawToken, from int) []TableTarget {
 	var out []TableTarget
 	for i := from; i+2 < len(toks); i++ {
-		if isNameTok(toks[i].TokenType) && toks[i+1].TokenType == "DOT" && isNameTok(toks[i+2].TokenType) {
+		// A keyword-lexed segment (`hg_safe.order`) is a name too
+		// (rawTableNameTok, X-6c2236fc99).
+		if rawTableNameTok(toks[i]) && toks[i+1].TokenType == "DOT" && rawTableNameTok(toks[i+2]) {
 			if i > 0 && toks[i-1].TokenType == "DOT" {
 				continue
 			}
@@ -413,7 +415,7 @@ func OpaqueTextDatabases(e Engine, text string) (dbs []string, ok bool) {
 		return nil, false
 	}
 	for i := 0; i+2 < len(toks); i++ {
-		if isNameTok(toks[i].TokenType) && toks[i+1].TokenType == "DOT" && isNameTok(toks[i+2].TokenType) {
+		if rawTableNameTok(toks[i]) && toks[i+1].TokenType == "DOT" && rawTableNameTok(toks[i+2]) {
 			if i > 0 && toks[i-1].TokenType == "DOT" {
 				continue // the table half of a longer run, never a qualifier
 			}
@@ -446,11 +448,18 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 	// splits a Raw action at a comma inside a bracket group, and the joined
 	// text makes the group whole again) without one action's shape — an ADD
 	// PROJECTION body — changing how another is scanned.
-	// An EXPLAIN subquery, `(EXPLAIN …)`, in any action: ClickHouse accepts one
-	// wherever a subquery is accepted and executes it as viewExplain(…), and an
-	// `EXPLAIN AST <statement>` need not carry a SELECT keyword (fix round 1).
-	for i := 1; i < len(toks); i++ {
-		if toks[i-1].TokenType == "L_PAREN" && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, "EXPLAIN") {
+	// An EXPLAIN or TABLE subquery in any action (opaqueParenQueryAt).
+	for i := range toks {
+		if opaqueParenQueryAt(toks, i) {
+			return true
+		}
+	}
+	// MODIFY QUERY replaces a materialized view's body, which is a query
+	// even without a SELECT (`MODIFY QUERY TABLE db.t`): always refused
+	// (spec 2026-09-26 R3).
+	for i := 0; i+1 < len(toks); i++ {
+		if opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, "MODIFY") &&
+			opaqueKeyword(toks[i+1]) && strings.EqualFold(toks[i+1].Text, "QUERY") {
 			return true
 		}
 	}
@@ -481,6 +490,75 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 		if opaqueCrossTableAction(segment) {
 			return true
 		}
+	}
+	return false
+}
+
+// opaqueParenQueryAt reports a subquery that needs no SELECT keyword at
+// toks[i]: `(` followed by an unquoted EXPLAIN, which ClickHouse accepts
+// wherever a subquery is accepted and executes as viewExplain(…) (`EXPLAIN
+// AST <statement>` need not carry a SELECT; fix round 1), or by a TABLE query
+// (opaqueTableQueryAt), ClickHouse's `(TABLE [db.]name)` that reads the whole
+// table (F-47cde5eb25, X-b5a3ae44e1).
+func opaqueParenQueryAt(toks []rawToken, i int) bool {
+	if i == 0 || toks[i-1].TokenType != "L_PAREN" || !opaqueKeyword(toks[i]) {
+		return false
+	}
+	if strings.EqualFold(toks[i].Text, "EXPLAIN") {
+		return true
+	}
+	return opaqueTableQueryAt(toks, i)
+}
+
+// opaqueTableQueryAt reports an unquoted TABLE at toks[i] that starts a
+// `TABLE [db.]name` query. After TABLE any name — a word, a keyword, a
+// leading-digit identifier (`2024_secrets`) or a quoted identifier — is read
+// as the table, except an operator word (IN, NOT, MOD, …) that continues an
+// expression over a column named `table`: one followed by an operand
+// (`(table IN (1, 2))`, `(table mod 2)`, `(table NOT IN …)`), or a callable IN
+// name followed by `(`. An operator word followed by anything else — `)`,
+// `.`, FINAL, SETTINGS, the end — is the table (`(TABLE mod FINAL)`).
+func opaqueTableQueryAt(toks []rawToken, i int) bool {
+	if !opaqueKeyword(toks[i]) || !strings.EqualFold(toks[i].Text, "TABLE") || i+1 >= len(toks) {
+		return false
+	}
+	next := toks[i+1]
+	if !rawTableNameTok(next) {
+		return false // an operator or punctuation: `(table)`, `(table = 1)`
+	}
+	if isCallableInName(next) && i+2 < len(toks) && toks[i+2].TokenType == "L_PAREN" {
+		// `(table `in`(42, …))`: a callable IN over a column named `table`,
+		// whose operand OpaqueInRefusedAt governs.
+		return false
+	}
+	if next.TokenType == "QUOTED_IDENTIFIER" || !tableOperatorWord(next.Text) {
+		return true
+	}
+	return i+2 >= len(toks) || !startsOperand(toks[i+2])
+}
+
+// startsOperand reports a token that can begin the right-hand side of an
+// operator: a literal, a name, a bracket, a sign or another operator word
+// (`NOT IN`, `IS NOT`).
+func startsOperand(tok rawToken) bool {
+	switch tok.TokenType {
+	case "L_PAREN", "L_BRACKET", "NUMBER", "STRING", "DOLLAR_STRING", "HEREDOC_STRING",
+		"HEREDOC_STRING_ALTERNATIVE", "VAR", "QUOTED_IDENTIFIER", "IDENTIFIER", "DASH", "PLUS":
+		return true
+	}
+	switch strings.ToUpper(tok.Text) {
+	case "NULL", "TRUE", "FALSE":
+		return true
+	}
+	return tableOperatorWord(tok.Text)
+}
+
+// tableOperatorWord reports a word that, after a column named `table`,
+// continues an expression rather than naming a table.
+func tableOperatorWord(word string) bool {
+	switch strings.ToUpper(word) {
+	case "IN", "NOT", "GLOBAL", "IS", "AND", "OR", "LIKE", "ILIKE", "BETWEEN", "REGEXP", "DIV", "MOD":
+		return true
 	}
 	return false
 }
@@ -893,9 +971,12 @@ func OpaqueInsertQueryText(ast AST) (string, bool, error) {
 // (OpaqueInsertQueryText) can read a table the rewriter does not see (spec
 // 2026-09-26 R5 / R2): a FROM / JOIN / WITH keyword, more than one SELECT (a
 // subquery), an IN-family occurrence whose operand region is not
-// literal-only (OpaqueInRefusedAt), a lookup-family call, or an
-// Identifier parameter. `SETTINGS … SELECT 1`, `SETTINGS … VALUES (…)` and
-// `FORMAT …` pass. A tokenizer failure is ungoverned.
+// literal-only (OpaqueInRefusedAt), a lookup-family call, an Identifier
+// parameter, a TABLE query, parenthesised or not (opaqueTableQueryAt), an
+// EXPLAIN, a set operation (UNION / INTERSECT / EXCEPT), or a SELECT after
+// VALUES (a subquery inside a row). `SETTINGS … SELECT 1`,
+// `SETTINGS … VALUES (…)` and `FORMAT …` pass. A tokenizer failure is
+// ungoverned.
 func OpaqueInsertQueryIsUngoverned(e Engine, text string) bool {
 	toks, err := tokenizeRaw(e, text)
 	if err != nil {
@@ -905,8 +986,9 @@ func OpaqueInsertQueryIsUngoverned(e Engine, text string) bool {
 		return true
 	}
 	selects := 0
+	values := false
 	for i, tok := range toks {
-		if OpaqueInRefusedAt(toks, i) {
+		if OpaqueInRefusedAt(toks, i) || opaqueParenQueryAt(toks, i) {
 			return true
 		}
 		if tok.TokenType != "STRING" && IsStringLookup(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "L_PAREN" {
@@ -915,10 +997,18 @@ func OpaqueInsertQueryIsUngoverned(e Engine, text string) bool {
 		if !opaqueKeyword(tok) {
 			continue
 		}
+		if opaqueTableQueryAt(toks, i) {
+			return true // `SETTINGS … TABLE db.t`, `… UNION ALL TABLE db.t`
+		}
 		switch strings.ToUpper(tok.Text) {
-		case "FROM", "JOIN", "WITH":
+		case "FROM", "JOIN", "WITH", "EXPLAIN", "UNION", "INTERSECT", "EXCEPT":
 			return true
+		case "VALUES":
+			values = true
 		case "SELECT":
+			if values {
+				return true
+			}
 			selects++
 		}
 	}

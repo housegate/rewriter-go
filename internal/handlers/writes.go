@@ -764,14 +764,18 @@ func dispatchRawTables(e engine.Engine, ast engine.AST, sql string, info engine.
 	resp := newWriteResp(stmt)
 
 	targets, _, err := engine.RawTableRefs(e, ast)
-	if err != nil {
+	if err != nil && !errors.Is(err, engine.ErrRawTargetUnparsed) {
 		return nil, false, err
 	}
 	// Defence in depth (round 3 N1): a RENAME / EXCHANGE / ALTER … UPDATE with no
 	// table target is a command whose TABLE keyword the scanner could not find
 	// (e.g. a lexer divergence the tokenizer did not already refuse). Refuse it
-	// rather than forward a command with nothing decided.
-	if len(targets) == 0 {
+	// rather than forward a command with nothing decided. So is one whose
+	// table positions do not parse as complete source / destination pairs
+	// (ErrRawTargetUnparsed): a single-sided RENAME rewrote only the
+	// destination and moved another database's table into the caller's
+	// (F-db7fb7f050).
+	if err != nil || len(targets) == 0 || (info.Sub != engine.CmdAlterUpdate && len(targets)%2 != 0) {
 		rejectUnsupported(resp, engine.UnsupportedStatementMessage)
 		resp.SqlAfterRewrite = sql
 		return resp, true, nil
@@ -798,7 +802,7 @@ func dispatchRawTables(e engine.Engine, ast engine.AST, sql string, info engine.
 		}
 	}
 	out, err := engine.SpliceRawTables(e, ast, decisions)
-	if errors.Is(err, engine.ErrRawTargetUndecided) {
+	if errors.Is(err, engine.ErrRawTargetUndecided) || errors.Is(err, engine.ErrRawTargetUnparsed) {
 		rejectUnsupported(resp, engine.UnsupportedStatementMessage)
 		resp.SqlAfterRewrite = sql
 		return resp, true, nil
