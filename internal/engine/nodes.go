@@ -1193,9 +1193,13 @@ type readSourceVisitor struct {
 //     nested scope. An identifier value (`WITH "other.secret" AS c`,
 //     `WITH w AS c`) binds nothing: ClickHouse reads a table through it, so
 //     declareCTEBinding leaves it out and lets it shadow an enclosing binding;
-//   - projection: a projection alias binds an IN operand as an expression
-//     only in its own SELECT. In a nested SELECT the old analyzer reads the
-//     table of that name, so it is never inherited.
+//   - projection: a projection alias whose value is provably not a table
+//     reference binds an IN operand as an expression only in its own SELECT,
+//     outside its own defining expression and outside the FROM / JOIN
+//     clauses. In a nested SELECT the old analyzer reads the table of that
+//     name, so it is never inherited. An identifier-valued projection alias
+//     binds nothing and shadows an enclosing binding of its name, like an
+//     identifier-valued WITH alias.
 //
 // A table-source alias (FROM / JOIN table, subquery or table function) binds
 // nothing here: in an enclosing SELECT both analyzers read the table of that
@@ -1639,13 +1643,18 @@ func walkSelectObjects(selectNode map[string]any, parent readSourceScope, visito
 	}
 	scope = selectAliasScope(selectNode, scope)
 
-	if err := walkExpression(selectNode["expressions"], scope, visitor); err != nil {
+	if err := walkProjectionExpressions(selectNode["expressions"], scope, visitor); err != nil {
 		return err
 	}
-	if err := walkTableSource(selectNode["from"], scope, visitor); err != nil {
+	// A projection alias binds no IN operand in a FROM / JOIN source or a
+	// JOIN condition: an operand there is a table like any other, which
+	// fails safe (see readSourceScope.projection).
+	sourceScope := scope
+	sourceScope.projection = nil
+	if err := walkTableSource(selectNode["from"], sourceScope, visitor); err != nil {
 		return err
 	}
-	if err := walkJoinObjects(selectNode["joins"], scope, visitor); err != nil {
+	if err := walkJoinObjects(selectNode["joins"], sourceScope, visitor); err != nil {
 		return err
 	}
 	if err := walkExpression(selectNode["lateral_views"], scope, visitor); err != nil {
@@ -2067,23 +2076,79 @@ func selectAliasScope(selectNode map[string]any, parent readSourceScope) readSou
 		return parent
 	}
 	projection := make(map[string]bool)
+	binds, shadows := collectProjectionAliases(selectNode["expressions"])
 	if !parent.storedView {
 		// In a stored view body no projection alias binds an IN operand.
-		collectProjectionAliases(selectNode["expressions"], projection)
+		for name := range binds {
+			projection[name] = true
+		}
+	}
+	if len(shadows) > 0 {
+		// An identifier-valued projection alias binds nothing and shadows
+		// every enclosing binding of its name, like an identifier-valued
+		// WITH alias (declareCTEBinding).
+		parent.aliases = cloneReadSourceNames(parent.aliases, 0)
+		parent.ctes = cloneReadSourceNames(parent.ctes, 0)
+		for name := range shadows {
+			delete(parent.aliases, name)
+			delete(parent.ctes, name)
+		}
 	}
 	parent.projection = projection
 	return parent
 }
 
-func collectProjectionAliases(node any, aliases map[string]bool) {
+// collectProjectionAliases splits a SELECT list's aliases. One whose value is
+// provably not a table reference (withValueIsNotTableReference) binds an IN
+// operand of its name as an expression. Any other (an identifier, quoted or
+// qualified, or a chain through another alias) binds nothing: ClickHouse
+// resolves `a IN c` through `x.secret AS c` to the table x.secret names, so
+// treating it as a binding forwarded the operand unrewritten into another
+// tenant's, a protected or an SI physical table (F-dc1c854895, X-f1aeaa35be).
+// A name aliased both ways is a shadow only.
+func collectProjectionAliases(node any) (binds, shadows map[string]bool) {
+	binds, shadows = map[string]bool{}, map[string]bool{}
 	expressions, _ := node.([]any)
 	for _, raw := range expressions {
 		expression, _ := raw.(map[string]any)
 		alias, _ := expression["alias"].(map[string]any)
-		if name := concreteIdentifierName(alias["alias"]); name != "" {
-			aliases[name] = true
+		name := concreteIdentifierName(alias["alias"])
+		if name == "" {
+			continue
+		}
+		if withValueIsNotTableReference(alias["this"]) {
+			binds[name] = true
+		} else {
+			shadows[name] = true
 		}
 	}
+	for name := range shadows {
+		delete(binds, name)
+	}
+	return binds, shadows
+}
+
+// walkProjectionExpressions walks a SELECT list. A projection alias does not
+// bind inside its own defining expression: `(a IN c) AS c` reads the table
+// c there, which fails safe.
+func walkProjectionExpressions(node any, scope readSourceScope, visitor readSourceVisitor) error {
+	expressions, ok := node.([]any)
+	if !ok || len(scope.projection) == 0 {
+		return walkExpression(node, scope, visitor)
+	}
+	for _, raw := range expressions {
+		own := scope
+		expression, _ := raw.(map[string]any)
+		alias, _ := expression["alias"].(map[string]any)
+		if name := concreteIdentifierName(alias["alias"]); name != "" && scope.projection[name] {
+			own.projection = cloneReadSourceNames(scope.projection, 0)
+			delete(own.projection, name)
+		}
+		if err := walkExpression(raw, own, visitor); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // walkTableSource is the only source-role entry point. It may emit recognized
