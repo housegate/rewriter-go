@@ -1637,7 +1637,14 @@ func walkReadQuery(node any, parent readSourceScope, visitor readSourceVisitor) 
 }
 
 func walkSelectObjects(selectNode map[string]any, parent readSourceScope, visitor readSourceVisitor) error {
-	scope, err := walkWithObjects(selectNode["with"], parent, visitor)
+	// ClickHouse builds a SELECT's alias map from all of its clauses before it
+	// resolves names in its WITH, so the SELECT's shadows already apply there
+	// (`WITH (x IN c) AS e SELECT other_phys.secret AS c, e …`).
+	var shadows map[string]bool
+	if !parent.unbound {
+		_, shadows = selectAliasSets(selectNode, parent.storedView)
+	}
+	scope, err := walkWithObjectsShadowed(selectNode["with"], withoutBindings(parent, shadows), visitor, shadows)
 	if err != nil {
 		return err
 	}
@@ -1711,7 +1718,15 @@ func walkSelectObjects(selectNode map[string]any, parent readSourceScope, visito
 }
 
 func walkSetObjects(setNode map[string]any, parent readSourceScope, visitor readSourceVisitor) error {
-	scope, err := walkWithObjects(setNode["with"], parent, visitor)
+	// Polyglot attaches a leading WITH to the set node; ClickHouse attaches
+	// it to the first arm. Every arm's shadows apply to it (fail-safe: an
+	// operand they shadow is a table).
+	var shadows map[string]bool
+	if setNode["with"] != nil && !parent.unbound {
+		shadows = map[string]bool{}
+		collectSetArmShadows(setNode, parent.storedView, shadows)
+	}
+	scope, err := walkWithObjectsShadowed(setNode["with"], withoutBindings(parent, shadows), visitor, shadows)
 	if err != nil {
 		return err
 	}
@@ -1736,6 +1751,16 @@ func walkSetObjects(setNode map[string]any, parent readSourceScope, visitor read
 }
 
 func walkWithObjects(withNode any, parent readSourceScope, visitor readSourceVisitor) (readSourceScope, error) {
+	return walkWithObjectsShadowed(withNode, parent, visitor, nil)
+}
+
+// walkWithObjectsShadowed walks a WITH clause. A name in shadows (the
+// enclosing SELECT's aliases that bind nothing), or aliased by an `expr AS
+// name` nested in any of this WITH's expression values, binds nothing here and
+// is removed from every enclosing binding before any value is walked: in
+// `WITH 1 AS c, identity(other_phys.secret AS c) AS d, (x IN c) AS e`
+// ClickHouse resolves c through the nested alias.
+func walkWithObjectsShadowed(withNode any, parent readSourceScope, visitor readSourceVisitor, shadows map[string]bool) (readSourceScope, error) {
 	if wrapped, ok := withNode.(map[string]any); ok {
 		if body, exists := wrapped["with"].(map[string]any); exists {
 			withNode = body
@@ -1753,11 +1778,29 @@ func walkWithObjects(withNode any, parent readSourceScope, visitor readSourceVis
 		storedView: parent.storedView,
 		unbound:    parent.unbound,
 	}
+	shadowed := cloneReadSourceNames(shadows, 0)
+	if !scope.unbound {
+		for _, raw := range ctes {
+			cte, _ := raw.(map[string]any)
+			collectExpressionAliases(cte["this"], shadowed)
+		}
+	}
+	for name := range shadowed {
+		delete(scope.aliases, name)
+		delete(scope.ctes, name)
+	}
+	declare := func(cte map[string]any) {
+		declareCTEBinding(scope, cte)
+		if name := concreteIdentifierName(cte["alias"]); shadowed[name] {
+			delete(scope.aliases, name)
+			delete(scope.ctes, name)
+		}
+	}
 	recursive, _ := with["recursive"].(bool)
 	if recursive {
 		for _, raw := range ctes {
 			cte, _ := raw.(map[string]any)
-			declareCTEBinding(scope, cte)
+			declare(cte)
 		}
 	}
 	for _, raw := range ctes {
@@ -1766,7 +1809,7 @@ func walkWithObjects(withNode any, parent readSourceScope, visitor readSourceVis
 			return scope, err
 		}
 		if !recursive {
-			declareCTEBinding(scope, cte)
+			declare(cte)
 		}
 		if err := rejectUnknownReadFields(cte, fields(
 			"alias", "this", "columns", "materialized", "key_expressions",
@@ -2076,41 +2119,82 @@ func selectAliasScope(selectNode map[string]any, parent readSourceScope) readSou
 		return parent
 	}
 	projection := make(map[string]bool)
-	binds, shadows := collectProjectionAliases(selectNode["expressions"])
-	// An `expr AS c` nested anywhere in this SELECT's clauses (a call
-	// argument, an array element, WHERE, a WITH value, a JOIN condition) is
-	// in the same alias scope: it binds nothing here and shadows an enclosing
-	// WITH alias or CTE of its name, so `WITH 1 AS c SELECT
-	// identity(other_phys.secret AS c) … WHERE x IN c` reads a table through
-	// c and the operand is rewritten as one (fail-safe).
-	collectNestedAliases(selectNode, shadows)
-	if parent.storedView {
-		// In a stored view body no projection alias binds an IN operand, and
-		// every one shadows an enclosing WITH alias of its name: ClickHouse
-		// then reads the table named after it.
-		for name := range binds {
-			shadows[name] = true
-		}
-	} else {
-		for name := range binds {
-			if !shadows[name] {
-				projection[name] = true
-			}
-		}
+	binds, shadows := selectAliasSets(selectNode, parent.storedView)
+	for name := range binds {
+		projection[name] = true
 	}
-	if len(shadows) > 0 {
-		// An identifier-valued projection alias binds nothing and shadows
-		// every enclosing binding of its name, like an identifier-valued
-		// WITH alias (declareCTEBinding).
-		parent.aliases = cloneReadSourceNames(parent.aliases, 0)
-		parent.ctes = cloneReadSourceNames(parent.ctes, 0)
-		for name := range shadows {
-			delete(parent.aliases, name)
-			delete(parent.ctes, name)
-		}
-	}
+	// A shadow binds nothing and removes every enclosing binding of its
+	// name, like an identifier-valued WITH alias (declareCTEBinding).
+	parent = withoutBindings(parent, shadows)
 	parent.projection = projection
 	return parent
+}
+
+// selectAliasSets splits a SELECT's aliases into the projection aliases that
+// bind an IN operand as an expression and the shadows that bind nothing:
+//   - an identifier-valued projection alias (collectProjectionAliases);
+//   - an `expr AS c` nested anywhere in the SELECT's clauses (a call
+//     argument, an array element, WHERE, a WITH value, a JOIN condition),
+//     which is in the same alias scope, so `WITH 1 AS c SELECT
+//     identity(other_phys.secret AS c) … WHERE x IN c` reads a table through
+//     c and the operand is rewritten as one (fail-safe);
+//   - in a stored view body, every projection alias: none binds an IN
+//     operand there, and ClickHouse reads the table named after it.
+func selectAliasSets(selectNode map[string]any, storedView bool) (binds, shadows map[string]bool) {
+	binds, shadows = collectProjectionAliases(selectNode["expressions"])
+	collectNestedAliases(selectNode, shadows)
+	for name := range binds {
+		if storedView {
+			shadows[name] = true
+		}
+		if shadows[name] {
+			delete(binds, name)
+		}
+	}
+	return binds, shadows
+}
+
+// collectSetArmShadows adds every arm's selectAliasSets shadows under a set
+// operation.
+func collectSetArmShadows(node any, storedView bool, out map[string]bool) {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	if selectNode, ok := m[NodeSelect].(map[string]any); ok {
+		_, shadows := selectAliasSets(selectNode, storedView)
+		for name := range shadows {
+			out[name] = true
+		}
+		return
+	}
+	for _, key := range []string{NodeUnion, NodeIntersect, NodeExcept} {
+		if setNode, ok := m[key].(map[string]any); ok {
+			collectSetArmShadows(setNode, storedView, out)
+			return
+		}
+	}
+	for _, key := range []string{"left", "right", "this"} {
+		collectSetArmShadows(m[key], storedView, out)
+	}
+	for _, key := range []string{"subquery", "paren"} {
+		collectSetArmShadows(m[key], storedView, out)
+	}
+}
+
+// withoutBindings returns scope with names removed from its WITH aliases and
+// CTEs (cloned, so the caller's maps are untouched).
+func withoutBindings(scope readSourceScope, names map[string]bool) readSourceScope {
+	if len(names) == 0 {
+		return scope
+	}
+	scope.aliases = cloneReadSourceNames(scope.aliases, 0)
+	scope.ctes = cloneReadSourceNames(scope.ctes, 0)
+	for name := range names {
+		delete(scope.aliases, name)
+		delete(scope.ctes, name)
+	}
+	return scope
 }
 
 // collectProjectionAliases splits a SELECT list's aliases. One whose value is
