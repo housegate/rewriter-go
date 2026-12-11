@@ -3591,3 +3591,37 @@ func TestTableRef_DescribeCallTargetCarriesOnlyLiterals(t *testing.T) {
 	}
 	runTablerefCases(t, cases)
 }
+
+// ClickHouse reads a whole table from a `(TABLE [db.]name)` subquery and
+// executes `(EXPLAIN …)` as viewExplain, neither with a SELECT keyword the
+// opaque scanners looked for, so opaque INSERT / ALTER / SHOW text carrying
+// one was forwarded with only its target rewritten (F-47cde5eb25,
+// X-b5a3ae44e1). A SELECT inside a VALUES row of opaque INSERT text is a
+// query the rewrite never reaches. All are R2 / R7 refusals.
+func TestTableRef_OpaqueTableAndExplainSubqueriesAreRefused(t *testing.T) {
+	var cases []tablerefCase
+	for _, si := range []bool{false, true} {
+		for _, sql := range []string{
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ((TABLE secret_tbl))",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ((table other.secret))",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT (TABLE secret_tbl)",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT (EXPLAIN PLAN SELECT 1)",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT ( /* c */ TABLE secret_tbl)",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ((SELECT 1))",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1), ((SELECT name))",
+			"ALTER TABLE db1.o UPDATE a = (TABLE other_db.secret) WHERE 1",
+			"ALTER TABLE db1.o UPDATE a = (Table secret_tbl) WHERE 1",
+			"ALTER TABLE db1.o DELETE WHERE a IN (1) OR a = (TABLE secret_tbl)",
+			"SHOW TABLES FROM db1 WHERE name = (TABLE secret_tbl)",
+			"SHOW TABLES FROM db1 WHERE name = (EXPLAIN AST SHOW TABLES)",
+			"SHOW DICTIONARIES FROM db1 WHERE name = (TABLE secret_tbl)",
+		} {
+			cases = append(cases, tablerefCase{name: sql, sql: sql, si: si,
+				wantCode: pb.RewriteCode_UnsupportedStatement, wantSQL: sql})
+		}
+		cases = append(cases, tablerefCase{name: "plain values still pass", si: si,
+			sql:      "INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1), (2)",
+			wantCode: pb.RewriteCode_Success})
+	}
+	runTablerefCases(t, cases)
+}

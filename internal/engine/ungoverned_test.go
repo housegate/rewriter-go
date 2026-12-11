@@ -409,3 +409,70 @@ func TestDeclaredTypeTexts(t *testing.T) {
 		}
 	}
 }
+
+// `(TABLE …)` reads a whole table and `(EXPLAIN …)` runs viewExplain, neither
+// with a SELECT keyword (F-47cde5eb25, X-b5a3ae44e1); a SELECT inside an opaque
+// INSERT's VALUES rows is a query the rewrite never reaches.
+func TestOpaqueScannersRefuseTableAndExplainSubqueries(t *testing.T) {
+	e := newTestEngine(t)
+	for _, text := range []string{
+		"UPDATE a = (TABLE other_db.secret) WHERE 1",
+		"UPDATE a = ( /* c */ table secret) WHERE 1",
+		"DELETE WHERE a = (EXPLAIN AST SELECT 1)",
+	} {
+		if !OpaqueTextIsUngoverned(e, text) {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = false", text)
+		}
+	}
+	for _, text := range []string{
+		"SETTINGS max_threads = 1 VALUES ((TABLE secret_tbl))",
+		"SETTINGS max_threads = 1 SELECT (EXPLAIN PLAN SELECT 1)",
+		"SETTINGS max_threads = 1 VALUES ((SELECT 1))",
+	} {
+		if !OpaqueInsertQueryIsUngoverned(e, text) {
+			t.Errorf("OpaqueInsertQueryIsUngoverned(%q) = false", text)
+		}
+	}
+	for _, text := range []string{"SETTINGS max_threads = 1 VALUES (1), ('(TABLE x)')", "SETTINGS max_threads = 1 SELECT 1, `table`"} {
+		if OpaqueInsertQueryIsUngoverned(e, text) {
+			t.Errorf("OpaqueInsertQueryIsUngoverned(%q) = true", text)
+		}
+	}
+	for _, sql := range []string{
+		"SHOW COLUMNS FROM db1.o WHERE name = (TABLE secret_tbl)",
+		"SHOW DICTIONARIES FROM db1 WHERE name = (EXPLAIN AST SHOW TABLES)",
+	} {
+		info, err := ParseDBLevel(e, sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ShowBodyIsUngoverned(e, info, sql) {
+			t.Errorf("ShowBodyIsUngoverned(%q) = false", sql)
+		}
+	}
+}
+
+func TestOpaqueParenTableForms(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"UPDATE a = (TABLE secret) WHERE 1":           true,
+		"UPDATE a = (TABLE db.secret) WHERE 1":        true,
+		"UPDATE a = (TABLE `db2.x`) WHERE 1":          true,
+		"UPDATE a = (TABLE in) WHERE 1":               true,
+		"UPDATE a = (TABLE not.x) WHERE 1":            true,
+		"UPDATE a = (TABLE order) WHERE 1":            true,
+		"UPDATE a = (table IN (1, 2)) WHERE 1":        false,
+		"UPDATE a = (table NOT IN (1, 2)) WHERE 1":    false,
+		"UPDATE a = (table) WHERE 1":                  false,
+		"UPDATE a = (table = 1) WHERE 1":              false,
+		"UPDATE a = (`table` AS x) WHERE 1":           false,
+		"UPDATE a = ('(TABLE x)') WHERE 1":            false,
+		"UPDATE a = (EXPLAIN AST SELECT 1) WHERE 1":   true,
+		"UPDATE a = (TABLE `in`) WHERE 1":             true,
+		"UPDATE a = (table `in`(42, (1, 2))) WHERE 1": false,
+	} {
+		if got := OpaqueTextIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
