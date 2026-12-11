@@ -36,3 +36,31 @@ func TestContainsReadBearingNodeCountsIdentifierParameters(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribeCallTargetIsLiteral(t *testing.T) {
+	e := newTestEngine(t)
+	for sql, want := range map[string]bool{
+		"DESCRIBE TABLE numbers(10)":                    true,
+		"DESC numbers()":                                true,
+		"DESCRIBE numbers(-1, 'x', $$y$$)":              true,
+		"DESCRIBE TABLE numbers(10) FORMAT JSON":        true,
+		"DESCRIBE TABLE `view`(SELECT 1)":               false,
+		"DESCRIBE TABLE `ViewExplain`('EXPLAIN', '')":   false,
+		"DESCRIBE TABLE db.numbers(10)":                 false,
+		"DESCRIBE TABLE numbers(1,)":                    false,
+		"DESCRIBE TABLE numbers(-)":                     false,
+		"DESCRIBE TABLE numbers(--1)":                   false,
+		"DESCRIBE TABLE numbers(1 2)":                   false,
+		"DESCRIBE TABLE numbers(a)":                     false,
+		"DESCRIBE TABLE numbers((1))":                   false,
+		"DESCRIBE TABLE numbers(1":                      false,
+		"DESCRIBE TABLE numbers(1) SETTINGS a = (1)":    false,
+		"DESCRIBE TABLE url('x' || (SELECT 1), 'CSV')":  false,
+		"DESCRIBE TABLE numbers(1) /* ( */":             true,
+		"DESCRIBE TABLE numbers(1, /* ) */ (SELECT 1))": false,
+	} {
+		if got := DescribeCallTargetIsLiteral(e, sql); got != want {
+			t.Errorf("%s: DescribeCallTargetIsLiteral = %v, want %v", sql, got, want)
+		}
+	}
+}

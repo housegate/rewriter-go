@@ -238,7 +238,7 @@ func objectTargetCallArgDatabases(toks []rawToken, openIdx int) (out []string, o
 	groupStart := openIdx + 1
 	addGroup := func(group []rawToken) {
 		switch {
-		case len(group) == 1 && group[0].TokenType == "STRING":
+		case len(group) == 1 && stringLiteralTokenType(group[0].TokenType):
 			out = append(out, firstDotSegment(group[0].Text))
 		case len(group) == 1 && isNameTok(group[0].TokenType):
 			out = append(out, group[0].Text)
@@ -264,6 +264,94 @@ func objectTargetCallArgDatabases(toks []rawToken, openIdx int) (out []string, o
 		}
 	}
 	return nil, false
+}
+
+// stringLiteralTokenType reports a string literal token: quoted, or a heredoc.
+func stringLiteralTokenType(tt string) bool {
+	switch tt {
+	case "STRING", "DOLLAR_STRING", "HEREDOC_STRING", "HEREDOC_STRING_ALTERNATIVE":
+		return true
+	}
+	return false
+}
+
+// DescribeCallTargetIsLiteral reports whether a DESCRIBE whose target is a
+// table-function call carries nothing but literals: the function is
+// unqualified and not query-bodied (QueryBodiedTableFunction), every
+// top-level argument is one string or number literal (a number may be
+// negated), and no parenthesis follows the call. A query, an expression or an
+// identifier anywhere in the call is evaluated by ClickHouse as written, so
+// such a target cannot be forwarded verbatim (F-a3b3d97749, F-479795a9d2).
+// It is false for anything it cannot read, including a tokenizer error.
+func DescribeCallTargetIsLiteral(e Engine, sql string) bool {
+	toks, err := tokenizeRaw(e, sql)
+	if err != nil || len(toks) == 0 {
+		return false
+	}
+	i := 0
+	switch strings.ToUpper(toks[0].Text) {
+	case "DESCRIBE", "DESC":
+		i = 1
+	default:
+		return false
+	}
+	if i < len(toks) && strings.EqualFold(toks[i].Text, "TEMPORARY") {
+		i++
+	}
+	if i < len(toks) && strings.EqualFold(toks[i].Text, "TABLE") {
+		i++
+	}
+	if i+1 >= len(toks) || !isNameTok(toks[i].TokenType) || toks[i+1].TokenType != "L_PAREN" {
+		return false
+	}
+	if QueryBodiedTableFunction(toks[i].Text) {
+		return false
+	}
+	// Per argument: empty, after a sign (needs a number), or one literal.
+	const (
+		argEmpty = iota
+		argSign
+		argLiteral
+	)
+	open := i + 1
+	state := argEmpty
+	for i = open + 1; i < len(toks); i++ {
+		switch tt := toks[i].TokenType; {
+		case stringLiteralTokenType(tt):
+			if state != argEmpty {
+				return false
+			}
+			state = argLiteral
+		case tt == "NUMBER":
+			if state == argLiteral {
+				return false
+			}
+			state = argLiteral
+		case tt == "DASH":
+			if state != argEmpty {
+				return false
+			}
+			state = argSign
+		case tt == "COMMA":
+			if state != argLiteral {
+				return false
+			}
+			state = argEmpty
+		case tt == "R_PAREN":
+			if state == argSign || (state == argEmpty && i != open+1) {
+				return false // `f(-)`, `f(1,)`
+			}
+			for _, tk := range toks[i+1:] {
+				if tk.TokenType == "L_PAREN" {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return false // the call never closes
 }
 
 // firstDotSegment returns s up to (not including) its first '.', or s
