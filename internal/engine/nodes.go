@@ -2077,10 +2077,25 @@ func selectAliasScope(selectNode map[string]any, parent readSourceScope) readSou
 	}
 	projection := make(map[string]bool)
 	binds, shadows := collectProjectionAliases(selectNode["expressions"])
-	if !parent.storedView {
-		// In a stored view body no projection alias binds an IN operand.
+	// An `expr AS c` nested anywhere in this SELECT's clauses (a call
+	// argument, an array element, WHERE, a WITH value, a JOIN condition) is
+	// in the same alias scope: it binds nothing here and shadows an enclosing
+	// WITH alias or CTE of its name, so `WITH 1 AS c SELECT
+	// identity(other_phys.secret AS c) … WHERE x IN c` reads a table through
+	// c and the operand is rewritten as one (fail-safe).
+	collectNestedAliases(selectNode, shadows)
+	if parent.storedView {
+		// In a stored view body no projection alias binds an IN operand, and
+		// every one shadows an enclosing WITH alias of its name: ClickHouse
+		// then reads the table named after it.
 		for name := range binds {
-			projection[name] = true
+			shadows[name] = true
+		}
+	} else {
+		for name := range binds {
+			if !shadows[name] {
+				projection[name] = true
+			}
 		}
 	}
 	if len(shadows) > 0 {
@@ -2126,6 +2141,56 @@ func collectProjectionAliases(node any) (binds, shadows map[string]bool) {
 		delete(binds, name)
 	}
 	return binds, shadows
+}
+
+// collectNestedAliases records the name of every expression alias (`expr AS
+// name`) inside node except a top-level projection alias of the SELECT list
+// itself, without entering a nested query (whose aliases are its own).
+func collectNestedAliases(node any, out map[string]bool) {
+	selectNode, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	for key, child := range selectNode {
+		if key != "expressions" {
+			collectExpressionAliases(child, out)
+			continue
+		}
+		expressions, _ := child.([]any)
+		for _, raw := range expressions {
+			expression, _ := raw.(map[string]any)
+			if alias, ok := expression["alias"].(map[string]any); ok && len(expression) == 1 {
+				collectExpressionAliases(alias["this"], out)
+				continue
+			}
+			collectExpressionAliases(raw, out)
+		}
+	}
+}
+
+func collectExpressionAliases(node any, out map[string]bool) {
+	switch n := node.(type) {
+	case []any:
+		for _, child := range n {
+			collectExpressionAliases(child, out)
+		}
+	case map[string]any:
+		for _, key := range []string{NodeSelect, NodeUnion, NodeIntersect, NodeExcept, "subquery"} {
+			if _, ok := n[key].(map[string]any); ok {
+				return
+			}
+		}
+		if alias, ok := n["alias"].(map[string]any); ok {
+			if _, expression := alias["this"]; expression {
+				if name := concreteIdentifierName(alias["alias"]); name != "" {
+					out[name] = true
+				}
+			}
+		}
+		for _, child := range n {
+			collectExpressionAliases(child, out)
+		}
+	}
 }
 
 // walkProjectionExpressions walks a SELECT list. A projection alias does not
