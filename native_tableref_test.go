@@ -3548,7 +3548,7 @@ func TestTableRef_IdentifierParameterInUnmodelledCarrierIsRefused(t *testing.T) 
 
 // A DESCRIBE whose target is a table-function call was echoed verbatim
 // whenever T5 allowed the function, so a query inside its arguments ran
-// unrewritten: `` DESCRIBE TABLE `view`(SELECT …) `` described another
+// unrewritten: “ DESCRIBE TABLE `view`(SELECT …) “ described another
 // tenant's or an SI physical table (with _hg_row_id), and a scalar subquery
 // inside url() / numbers() read one (F-a3b3d97749, F-479795a9d2). In dynamic
 // mode only a call to a non-query-bodied function whose arguments are each a
@@ -3624,4 +3624,107 @@ func TestTableRef_OpaqueTableAndExplainSubqueriesAreRefused(t *testing.T) {
 			wantCode: pb.RewriteCode_Success})
 	}
 	runTablerefCases(t, cases)
+}
+
+// An unquoted database or table name Polyglot lexes as a keyword (`default`,
+// `order`, `format`, `user`) or a leading-digit identifier was skipped by the
+// raw command scanner, and dispatchRawTables accepted any non-empty target
+// list, so `RENAME TABLE default.order TO db1.stolen` rewrote only the
+// destination and moved another database's table into the caller's
+// (F-db7fb7f050, X-6c2236fc99). Keyword names are now table names, and a
+// RENAME / EXCHANGE item that is not one source and one destination refuses.
+func TestTableRef_KeywordNamedRawTargetsAreDecided(t *testing.T) {
+	var cases []tablerefCase
+	for _, si := range []bool{false, true} {
+		for _, sql := range []string{
+			"RENAME TABLE default.order TO db1.stolen",
+			"RENAME TABLE db1.a TO db1.b, default.order TO db1.stolen",
+			"RENAME TABLE default.user TO db1.stolen",
+			"RENAME TABLE phys.format TO db1.stolen",
+			"RENAME TABLE hg_safe.order TO db1.stolen",
+			"EXCHANGE TABLES default.order AND db1.stolen",
+			"EXCHANGE TABLES db1.a AND db1.b, default.order AND db1.stolen",
+			"RENAME TABLE 1db.events TO db1.stolen",
+			"ALTER TABLE default.order UPDATE a = 1 WHERE 1",
+			"ALTER TABLE phys.format UPDATE a = 1 WHERE 1",
+			"RENAME TABLE db1.a TO db1.b, db1.c",
+			"RENAME TABLE db1.a TO db1.b db1.c TO db1.d",
+			"RENAME TABLE db1.a TO db1.b ON CLUSTER c, db1.c TO db1.d",
+		} {
+			c := tablerefCase{name: sql, sql: sql, si: si, wantSQL: sql}
+			cases = append(cases, c)
+		}
+	}
+	e := newEngine(t)
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("%s/si=%v", c.sql, c.si), func(t *testing.T) {
+			resp, err := doRewrite(e, c.sql, tablerefOpts(c.si))
+			if err != nil {
+				t.Fatalf("doRewrite: %v", err)
+			}
+			if resp.GetCode() == pb.RewriteCode_Success {
+				t.Fatalf("forwarded: %s", resp.GetSqlAfterRewrite())
+			}
+			if resp.GetSqlAfterRewrite() != c.sql {
+				t.Fatalf("refusal did not echo the input: %s", resp.GetSqlAfterRewrite())
+			}
+		})
+	}
+	// Keyword names inside the caller's own database are rewritten on both
+	// sides.
+	runTablerefCases(t, []tablerefCase{
+		{name: "keyword pair", sql: "RENAME TABLE db1.order TO db1.format",
+			wantCode: pb.RewriteCode_Success, wantSQL: `RENAME TABLE phys.` + "`db1.order`" + ` TO phys.` + "`db1.format`",
+			wantAcc: []string{"db1.order", "db1.format"}},
+		{name: "unqualified keyword", sql: "RENAME TABLE order TO db1.stolen",
+			wantCode: pb.RewriteCode_Success, wantSQL: `RENAME TABLE phys.` + "`db1.order`" + ` TO phys.` + "`db1.stolen`",
+			wantAcc: []string{".order", "db1.stolen"}},
+		{name: "keyword exchange", sql: "EXCHANGE TABLES db1.user AND db1.o",
+			wantCode: pb.RewriteCode_Success, wantSQL: `EXCHANGE TABLES phys.` + "`db1.user`" + ` AND phys.` + "`db1.o`",
+			wantAcc: []string{"db1.user", "db1.o"}},
+	})
+}
+
+// The opaque-text T3 / SI qualifier scans skipped a keyword-lexed segment, so
+// `hg_safe.order` or `phys.format` in an ALTER tail or a SHOW body escaped the
+// check a plain name gets (#23 of the 2026-12-11 audit, with X-6c2236fc99).
+// A keyword-spelled name answers exactly as a plain one.
+func TestTableRef_KeywordQualifiersInOpaqueTextAreChecked(t *testing.T) {
+	e := newEngine(t)
+	for _, si := range []bool{false, true} {
+		for _, tmpl := range []string{
+			"ALTER TABLE db1.o UPDATE a = 1 WHERE %s.%s = 1",
+			"ALTER TABLE db1.o DELETE WHERE %s.%s = 1",
+			"SHOW COLUMNS FROM db1.o WHERE name = %s.%s",
+		} {
+			for _, db := range []string{"phys", "hg_safe", "hg_unsafe", "default", "order"} {
+				plain := fmt.Sprintf(tmpl, db, "x")
+				if db == "order" {
+					plain = fmt.Sprintf(tmpl, "zz_plain_db", "x")
+				}
+				keyword := fmt.Sprintf(tmpl, db, "format")
+				t.Run(fmt.Sprintf("%s/si=%v", keyword, si), func(t *testing.T) {
+					want, err := doRewrite(e, plain, tablerefOpts(si))
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := doRewrite(e, keyword, tablerefOpts(si))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if db == "order" {
+						// A keyword-spelled qualifier is a qualifier too.
+						if got.GetCode() != want.GetCode() {
+							t.Fatalf("code = %s (%s), want %s (%s)", got.GetCode(), got.GetMessage(), want.GetCode(), want.GetMessage())
+						}
+						return
+					}
+					wantMsg := strings.ReplaceAll(want.GetMessage(), db+".x", db+".format")
+					if got.GetCode() != want.GetCode() || got.GetMessage() != wantMsg {
+						t.Fatalf("code = %s (%s), want %s (%s)", got.GetCode(), got.GetMessage(), want.GetCode(), wantMsg)
+					}
+				})
+			}
+		}
+	}
 }

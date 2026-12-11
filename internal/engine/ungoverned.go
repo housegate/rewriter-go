@@ -393,7 +393,9 @@ func OpaqueTextQualifiedNames(e Engine, text string) (names []TableTarget, ok bo
 func qualifiedNameRuns(toks []rawToken, from int) []TableTarget {
 	var out []TableTarget
 	for i := from; i+2 < len(toks); i++ {
-		if isNameTok(toks[i].TokenType) && toks[i+1].TokenType == "DOT" && isNameTok(toks[i+2].TokenType) {
+		// A keyword-lexed segment (`hg_safe.order`) is a name too
+		// (rawTableNameTok, X-6c2236fc99).
+		if rawTableNameTok(toks[i]) && toks[i+1].TokenType == "DOT" && rawTableNameTok(toks[i+2]) {
 			if i > 0 && toks[i-1].TokenType == "DOT" {
 				continue
 			}
@@ -413,7 +415,7 @@ func OpaqueTextDatabases(e Engine, text string) (dbs []string, ok bool) {
 		return nil, false
 	}
 	for i := 0; i+2 < len(toks); i++ {
-		if isNameTok(toks[i].TokenType) && toks[i+1].TokenType == "DOT" && isNameTok(toks[i+2].TokenType) {
+		if rawTableNameTok(toks[i]) && toks[i+1].TokenType == "DOT" && rawTableNameTok(toks[i+2]) {
 			if i > 0 && toks[i-1].TokenType == "DOT" {
 				continue // the table half of a longer run, never a qualifier
 			}

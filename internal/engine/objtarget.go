@@ -240,9 +240,9 @@ func objectTargetCallArgDatabases(toks []rawToken, openIdx int) (out []string, o
 		switch {
 		case len(group) == 1 && stringLiteralTokenType(group[0].TokenType):
 			out = append(out, firstDotSegment(group[0].Text))
-		case len(group) == 1 && isNameTok(group[0].TokenType):
+		case len(group) == 1 && rawTableNameTok(group[0]):
 			out = append(out, group[0].Text)
-		case len(group) == 3 && isNameTok(group[0].TokenType) && group[1].TokenType == "DOT" && isNameTok(group[2].TokenType):
+		case len(group) == 3 && rawTableNameTok(group[0]) && group[1].TokenType == "DOT" && rawTableNameTok(group[2]):
 			out = append(out, group[0].Text)
 		}
 	}

@@ -437,7 +437,7 @@ func rawCommandDatabaseTargets(e Engine, ast AST) ([]TableTarget, error) {
 	}
 	var out []TableTarget
 	for i := database + 1; i < len(toks); i++ {
-		if isNameTok(toks[i].TokenType) {
+		if rawTableNameTok(toks[i]) {
 			out = append(out, TableTarget{DB: toks[i].Text})
 			break
 		}
@@ -446,7 +446,7 @@ func rawCommandDatabaseTargets(e Engine, ast AST) ([]TableTarget, error) {
 		for i := database + 1; i+1 < len(toks); i++ {
 			if toks[i].TokenType == "TO" || strings.EqualFold(toks[i].Text, "TO") {
 				for j := i + 1; j < len(toks); j++ {
-					if isNameTok(toks[j].TokenType) {
+					if rawTableNameTok(toks[j]) {
 						out = append(out, TableTarget{DB: toks[j].Text})
 						return out, nil
 					}
@@ -521,11 +521,11 @@ func rawActionCrossTableTarget(toks []rawToken) (TableTarget, bool) {
 }
 
 func rawTokenTableTarget(toks []rawToken, i int) (TableTarget, bool) {
-	if i >= len(toks) || !isNameTok(toks[i].TokenType) {
+	if i >= len(toks) || !rawTableNameTok(toks[i]) {
 		return TableTarget{}, false
 	}
 	first := toks[i].Text
-	if i+2 < len(toks) && toks[i+1].TokenType == "DOT" && isNameTok(toks[i+2].TokenType) {
+	if i+2 < len(toks) && toks[i+1].TokenType == "DOT" && rawTableNameTok(toks[i+2]) {
 		return TableTarget{DB: first, Table: toks[i+2].Text}, true
 	}
 	return TableTarget{Table: first}, true
@@ -1266,51 +1266,161 @@ func isNameTok(tt string) bool {
 	return tt == "VAR" || tt == "QUOTED_IDENTIFIER"
 }
 
-// scanTableRefs extracts every [db.]table name-run in a table-name position for
-// the command sub-kind:
+// rawTableNameTok reports a token that names a database or table in a raw
+// command's table position: a plain or quoted identifier, a leading-digit
+// IDENTIFIER (`1db`), or an unquoted word Polyglot lexes as a keyword
+// (`default`, `order`, `format`, `user`), which ClickHouse reads as a name
+// there. isNameTok's VAR / QUOTED_IDENTIFIER test skipped the last two, so
+// `RENAME TABLE default.order TO db1.stolen` rewrote only the destination
+// (F-db7fb7f050, X-6c2236fc99).
+func rawTableNameTok(tok rawToken) bool {
+	switch tok.TokenType {
+	case "VAR", "QUOTED_IDENTIFIER", "IDENTIFIER":
+		return true
+	case "STRING", "NUMBER", "DOLLAR_STRING", "HEREDOC_STRING", "HEREDOC_STRING_ALTERNATIVE":
+		return false
+	}
+	return identifierWordText(tok.Text)
+}
+
+// identifierWordText reports an unquoted word: ASCII letters, digits and
+// underscores, not all digits.
+func identifierWordText(s string) bool {
+	letter := false
+	for _, r := range s {
+		switch {
+		case r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			letter = true
+		case r >= '0' && r <= '9':
+		default:
+			return false
+		}
+	}
+	return letter
+}
+
+// parseRawTableName reads one `name` or `db DOT name` run at toks[i].
+func parseRawTableName(toks []rawToken, i int) (tableRefSpan, int, bool) {
+	if i >= len(toks) || !rawTableNameTok(toks[i]) {
+		return tableRefSpan{}, i, false
+	}
+	if i+2 < len(toks) && toks[i+1].TokenType == "DOT" {
+		if !rawTableNameTok(toks[i+2]) {
+			return tableRefSpan{}, i, false
+		}
+		return tableRefSpan{
+			Target: TableTarget{DB: toks[i].Text, Table: toks[i+2].Text},
+			Start:  toks[i].Span.Start, End: toks[i+2].Span.End,
+		}, i + 3, true
+	}
+	if i+1 < len(toks) && toks[i+1].TokenType == "DOT" {
+		return tableRefSpan{}, i, false // `db.` with no table
+	}
+	return tableRefSpan{
+		Target: TableTarget{Table: toks[i].Text},
+		Start:  toks[i].Span.Start, End: toks[i].Span.End,
+	}, i + 1, true
+}
+
+// scanTableRefs extracts every [db.]table name-run in a table-name position
+// for the command sub-kind, by grammar position:
 //
-//	rename/exchange: every name-run after the TABLE/TABLES keyword is a table
-//	alter_update:    only the single name-run immediately after TABLE
+//	rename:          RENAME TABLE a TO b [, c TO d …]
+//	exchange:        EXCHANGE TABLES a AND b [, c AND d …]
+//	alter_update:    the single name-run immediately after TABLE
+//	bare reject:     the first name-run after TABLE / TABLES, if any
 //
-// A name-run is name (DOT name)?. Non-name tokens (TO/AND/COMMA/keywords)
-// separate runs. The TABLE/TABLES boundary is matched on token TEXT (EXCHANGE
-// TABLES both lex as VAR, so a token-type gate would miss it). For a
-// QUOTED_IDENTIFIER the .Text already has its backticks stripped, so the Target
-// carries the unquoted identifier — matching the handler's unquoted rewrite key.
-func scanTableRefs(toks []rawToken, sub CommandSub) []tableRefSpan {
+// A name is any rawTableNameTok (keyword-lexed words included). ok=false
+// means the table positions do not parse: no TABLE / TABLES keyword, a
+// RENAME / EXCHANGE item that is not exactly one source and one destination,
+// or an ALTER whose TABLE is not followed by a name. The caller refuses such
+// a statement rather than forward a target it did not decide. After the
+// last pair only an ON CLUSTER clause, SETTINGS, SYNC and semicolons may
+// follow. The TABLE / TABLES boundary is matched on token TEXT (EXCHANGE
+// TABLES both lex as VAR). For a QUOTED_IDENTIFIER the .Text already has its
+// backticks stripped, so the Target carries the unquoted identifier.
+func scanTableRefs(toks []rawToken, sub CommandSub) ([]tableRefSpan, bool) {
 	start := -1
 	for i, tk := range toks {
-		if strings.EqualFold(tk.Text, "TABLE") || strings.EqualFold(tk.Text, "TABLES") {
+		if tk.TokenType != "QUOTED_IDENTIFIER" && (strings.EqualFold(tk.Text, "TABLE") || strings.EqualFold(tk.Text, "TABLES")) {
 			start = i + 1
 			break
 		}
 	}
 	if start < 0 {
-		return nil
+		return nil, sub == CmdBareReject
+	}
+	switch sub {
+	case CmdAlterUpdate:
+		span, _, ok := parseRawTableName(toks, start)
+		if !ok {
+			return nil, false
+		}
+		return []tableRefSpan{span}, true
+	case CmdBareReject:
+		for i := start; i < len(toks); i++ {
+			if span, _, ok := parseRawTableName(toks, i); ok {
+				return []tableRefSpan{span}, true
+			}
+		}
+		return nil, true
+	case CmdRename, CmdExchange:
+	default:
+		return nil, false
+	}
+	separator := "TO"
+	if sub == CmdExchange {
+		separator = "AND"
 	}
 	var out []tableRefSpan
 	i := start
-	for i < len(toks) {
-		if !isNameTok(toks[i].TokenType) {
+	for {
+		from, next, ok := parseRawTableName(toks, i)
+		if !ok || next >= len(toks) || toks[next].TokenType == "QUOTED_IDENTIFIER" || !strings.EqualFold(toks[next].Text, separator) {
+			return nil, false
+		}
+		to, after, ok := parseRawTableName(toks, next+1)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, from, to)
+		i = after
+		if i < len(toks) && toks[i].TokenType == "COMMA" {
 			i++
 			continue
 		}
-		var span tableRefSpan
-		if i+2 < len(toks) && toks[i+1].TokenType == "DOT" && isNameTok(toks[i+2].TokenType) {
-			span.Target = TableTarget{DB: toks[i].Text, Table: toks[i+2].Text}
-			span.Start, span.End = toks[i].Span.Start, toks[i+2].Span.End
-			i += 3
-		} else {
-			span.Target = TableTarget{Table: toks[i].Text}
-			span.Start, span.End = toks[i].Span.Start, toks[i].Span.End
-			i++
-		}
-		out = append(out, span)
-		if sub == CmdAlterUpdate || sub == CmdBareReject {
-			break
+		break
+	}
+	if !rawCommandTailIsPlain(toks[i:]) {
+		return nil, false
+	}
+	return out, true
+}
+
+// rawCommandTailIsPlain reports whether the tokens after the last RENAME /
+// EXCHANGE pair are only `ON CLUSTER <name>`, `SYNC`, a `SETTINGS` clause and
+// semicolons. Anything else would be a table position the scan did not read.
+func rawCommandTailIsPlain(toks []rawToken) bool {
+	for i := 0; i < len(toks); i++ {
+		tk := toks[i]
+		switch {
+		case tk.TokenType == "SEMICOLON":
+		case tk.TokenType != "QUOTED_IDENTIFIER" && strings.EqualFold(tk.Text, "ON"):
+			if i+2 >= len(toks) || !strings.EqualFold(toks[i+1].Text, "CLUSTER") {
+				return false
+			}
+			if !rawTableNameTok(toks[i+2]) && !stringLiteralTokenType(toks[i+2].TokenType) {
+				return false
+			}
+			i += 2
+		case tk.TokenType != "QUOTED_IDENTIFIER" && strings.EqualFold(tk.Text, "SYNC"):
+		case tk.TokenType != "QUOTED_IDENTIFIER" && strings.EqualFold(tk.Text, "SETTINGS"):
+			return true // R5 vets the clause
+		default:
+			return false
 		}
 	}
-	return out
+	return true
 }
 
 // RawTableRefs returns the table refs in a tier-C raw command (read-only), in
@@ -1332,13 +1442,20 @@ func RawTableRefs(e Engine, ast AST) ([]TableTarget, CommandSub, error) {
 	if err != nil {
 		return nil, sub, err
 	}
-	spans := scanTableRefs(toks, sub)
+	spans, ok := scanTableRefs(toks, sub)
+	if !ok {
+		return nil, sub, ErrRawTargetUnparsed
+	}
 	out := make([]TableTarget, 0, len(spans))
 	for _, s := range spans {
 		out = append(out, s.Target)
 	}
 	return out, sub, nil
 }
+
+// ErrRawTargetUnparsed reports a tier-C raw command whose table positions do
+// not parse (scanTableRefs); the statement must be refused.
+var ErrRawTargetUnparsed = errors.New("engine: raw command table targets do not parse")
 
 // ErrRawTargetUndecided reports a table-name span of a tier-C raw command that
 // the caller made no decision for; the statement must be refused.
@@ -1369,7 +1486,10 @@ func SpliceRawTables(e Engine, ast AST, decisions map[TableTarget]string) (strin
 	if err != nil {
 		return "", err
 	}
-	spans := scanTableRefs(toks, sub)
+	spans, ok := scanTableRefs(toks, sub)
+	if !ok {
+		return "", ErrRawTargetUnparsed
+	}
 	out := raw
 	for i := len(spans) - 1; i >= 0; i-- {
 		s := spans[i]
