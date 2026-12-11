@@ -214,14 +214,19 @@ func generateSnapshot(e Engine, ast AST) (string, error) {
 	return sql, nil
 }
 
-// snapshotSameStatement fails closed unless sql parses as one statement that
-// Polyglot regenerates to exactly generated.
+// snapshotSameStatement fails closed unless sql parses in full as one
+// statement that Polyglot regenerates to exactly generated.
 func snapshotSameStatement(e Engine, sql, generated string) error {
 	if !utf8.ValidString(sql) {
 		return snapshotSyntax
 	}
 	reparsed, err := e.ParseOne(sql)
 	if err != nil {
+		return snapshotSyntax
+	}
+	// ParseOne drops some trailing clauses (INTO OUTFILE, FORMAT, …), which
+	// would then regenerate away: the whole text must be the statement.
+	if err := CheckParsedInFull(e, sql, reparsed); err != nil {
 		return snapshotSyntax
 	}
 	regenerated, err := e.Generate(reparsed)

@@ -26,19 +26,12 @@ const maxParseDepth = 100
 // divergence.
 //
 // The lexer is iterative (it does not recurse on nesting), so tokenizing is
-// safe on any input. Fast path: a statement with at most maxParseDepth opening
-// bracket bytes in total cannot nest deeper than the cap however it lexes, and
-// is admitted without the FFI call. Fails closed: a tokenize or decode error
-// reports the statement as too deep.
+// safe on any input. Fast path: openingBracketsWithinCap admits a statement
+// without the FFI call. Depth is a stack of open brackets, popped only by a
+// closer of the same kind. Fails closed: a tokenize or decode error reports
+// the statement as too deep.
 func (e *polyglotEngine) exceedsNestingDepth(sql, dialect string) bool {
-	openers := 0
-	for i := 0; i < len(sql); i++ {
-		switch sql[i] {
-		case '(', '[', '{':
-			openers++
-		}
-	}
-	if openers <= maxParseDepth {
+	if openingBracketsWithinCap(sql) {
 		return false
 	}
 	raw, err := e.c.Tokenize(sql, dialect)
@@ -51,19 +44,37 @@ func (e *polyglotEngine) exceedsNestingDepth(sql, dialect string) bool {
 	if err := json.Unmarshal(raw, &toks); err != nil {
 		return true
 	}
-	depth := 0
+	// A closer pops only a matching opener. Polyglot skips the braces of a
+	// `{p:(…)}` parameter type while the enclosing ( / [ stay open on its
+	// parser stack, so a shared counter let `}` cancel `[` and hid the
+	// nesting. An unmatched closer is ignored, which can only over-count.
+	stack := make([]string, 0, maxParseDepth+1)
 	for _, t := range toks {
 		switch t.TokenType {
 		case "L_PAREN", "L_BRACKET", "L_BRACE":
-			depth++
-			if depth > maxParseDepth {
+			stack = append(stack, t.TokenType)
+			if len(stack) > maxParseDepth {
 				return true
 			}
 		case "R_PAREN", "R_BRACKET", "R_BRACE":
-			if depth > 0 {
-				depth--
+			if n := len(stack); n > 0 && stack[n-1] == "L_"+t.TokenType[2:] {
+				stack = stack[:n-1]
 			}
 		}
 	}
 	return false
+}
+
+// openingBracketsWithinCap is exceedsNestingDepth's FFI-free fast path: a
+// statement with at most maxParseDepth opening bracket bytes in total cannot
+// nest deeper than the cap however it lexes.
+func openingBracketsWithinCap(sql string) bool {
+	openers := 0
+	for i := 0; i < len(sql); i++ {
+		switch sql[i] {
+		case '(', '[', '{':
+			openers++
+		}
+	}
+	return openers <= maxParseDepth
 }

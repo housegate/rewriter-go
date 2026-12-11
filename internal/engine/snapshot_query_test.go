@@ -312,3 +312,28 @@ func TestSnapshotGenerateMultiByteQuotedAliasIsNotInjected(t *testing.T) {
 		})
 	}
 }
+
+// snapshotSameStatement proves the formatted snapshot SQL is the statement
+// Polyglot generated. ParseOne drops some trailing clauses (FORMAT, INTO
+// OUTFILE, a statement-level SETTINGS), so a tail must be refused by the
+// whole-statement check rather than regenerated away (review round 2 of
+// F-7882567f8c).
+func TestSnapshotSameStatementRefusesAnUnparsedTail(t *testing.T) {
+	e := newTestEngine(t)
+	ast, err := e.ParseOne("SELECT a FROM t.src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := e.Generate(ast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshotSameStatement(e, generated, generated); err != nil {
+		t.Fatalf("the generated statement itself was refused: %v", err)
+	}
+	for _, tail := range []string{" FORMAT Null", " INTO OUTFILE '/tmp/x'", " SETTINGS max_threads = 1", " XYZ", "; SELECT 2"} {
+		if err := snapshotSameStatement(e, generated+tail, generated); err == nil {
+			t.Errorf("tail %q was accepted", tail)
+		}
+	}
+}
