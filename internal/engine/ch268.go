@@ -94,7 +94,11 @@ func hasIdentifierParameter(node any) bool {
 			}
 		}
 	case map[string]any:
-		if p, ok := n["parameter"].(map[string]any); ok && p["expression"] == "Identifier" {
+		// identifierParameterNode also matches the name Polyglot flattens
+		// `t.{p:Identifier}` into, which carries no parameter node: bound to
+		// `_database` it reads the physical database name (review round 2
+		// of F-fde89b21c0).
+		if identifierParameterNode(n) {
 			return true
 		}
 		for _, v := range n {

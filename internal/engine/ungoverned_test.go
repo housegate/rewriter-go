@@ -455,24 +455,75 @@ func TestOpaqueScannersRefuseTableAndExplainSubqueries(t *testing.T) {
 func TestOpaqueParenTableForms(t *testing.T) {
 	e := newTestEngine(t)
 	for text, want := range map[string]bool{
-		"UPDATE a = (TABLE secret) WHERE 1":           true,
-		"UPDATE a = (TABLE db.secret) WHERE 1":        true,
-		"UPDATE a = (TABLE `db2.x`) WHERE 1":          true,
-		"UPDATE a = (TABLE in) WHERE 1":               true,
-		"UPDATE a = (TABLE not.x) WHERE 1":            true,
-		"UPDATE a = (TABLE order) WHERE 1":            true,
-		"UPDATE a = (table IN (1, 2)) WHERE 1":        false,
-		"UPDATE a = (table NOT IN (1, 2)) WHERE 1":    false,
-		"UPDATE a = (table) WHERE 1":                  false,
-		"UPDATE a = (table = 1) WHERE 1":              false,
-		"UPDATE a = (`table` AS x) WHERE 1":           false,
-		"UPDATE a = ('(TABLE x)') WHERE 1":            false,
-		"UPDATE a = (EXPLAIN AST SELECT 1) WHERE 1":   true,
-		"UPDATE a = (TABLE `in`) WHERE 1":             true,
-		"UPDATE a = (table `in`(42, (1, 2))) WHERE 1": false,
+		"UPDATE a = (TABLE secret) WHERE 1":                  true,
+		"UPDATE a = (TABLE db.secret) WHERE 1":               true,
+		"UPDATE a = (TABLE `db2.x`) WHERE 1":                 true,
+		"UPDATE a = (TABLE in) WHERE 1":                      true,
+		"UPDATE a = (TABLE not.x) WHERE 1":                   true,
+		"UPDATE a = (TABLE order) WHERE 1":                   true,
+		"UPDATE a = (table IN (1, 2)) WHERE 1":               false,
+		"UPDATE a = (table NOT IN (1, 2)) WHERE 1":           false,
+		"UPDATE a = (table) WHERE 1":                         false,
+		"UPDATE a = (table = 1) WHERE 1":                     false,
+		"UPDATE a = (`table` AS x) WHERE 1":                  false,
+		"UPDATE a = ('(TABLE x)') WHERE 1":                   false,
+		"UPDATE a = (EXPLAIN AST SELECT 1) WHERE 1":          true,
+		"UPDATE a = (TABLE 2024_secrets) WHERE 1":            true,
+		"UPDATE a = (TABLE 1db.secret) WHERE 1":              true,
+		"UPDATE a = (TABLE mod FINAL) WHERE 1":               true,
+		"UPDATE a = (TABLE in SETTINGS max_threads = 1)":     true,
+		"UPDATE a = (/*+ c */ TABLE secret) WHERE 1":         true,
+		"UPDATE a = (/*+ c */ EXPLAIN AST SELECT 1) WHERE 1": true,
+		"MODIFY QUERY TABLE secret":                          true,
+		"MODIFY QUERY SELECT 1":                              true,
+		"UPDATE a = (table mod 2) WHERE 1":                   false,
+		"UPDATE a = (table IN NULL) WHERE 1":                 false,
+		"UPDATE a = (table NOT IN (1)) WHERE 1":              false,
+		"UPDATE a = (TABLE `in`) WHERE 1":                    true,
+		"UPDATE a = (table `in`(42, (1, 2))) WHERE 1":        false,
 	} {
 		if got := OpaqueTextIsUngoverned(e, text); got != want {
 			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)
 		}
+	}
+}
+
+// A bare TABLE query, EXPLAIN or set operation in opaque INSERT text reads a
+// table the rewrite never reaches (review round 2 of F-47cde5eb25).
+func TestOpaqueInsertQueryRefusesBareTableQueries(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"SETTINGS max_threads = 1 TABLE `db2.secrets`":                      true,
+		"SETTINGS max_threads = 1 SELECT 1 WHERE 0 UNION ALL TABLE secrets": true,
+		"SETTINGS max_threads = 1 SELECT 1 INTERSECT SELECT 1":              true,
+		"SETTINGS max_threads = 1 EXPLAIN AST SELECT 1":                     true,
+		"SETTINGS max_threads = 1 VALUES ((TABLE 2024_secrets))":            true,
+		"SETTINGS max_threads = 1 VALUES (table IN (1, 2))":                 false,
+		"SETTINGS max_threads = 1 VALUES (1), (2)":                          false,
+		"SETTINGS max_threads = 1 SELECT 1":                                 false,
+	} {
+		if got := OpaqueInsertQueryIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueInsertQueryIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// ClickHouse reads `/*+ … */` as a comment; tokenizeRaw drops Polyglot's HINT
+// token so it separates nothing ClickHouse sees as adjacent.
+func TestTokenizeRawDropsHintComments(t *testing.T) {
+	e := newTestEngine(t)
+	toks, err := tokenizeRaw(e, "a = phys /*+ x */ . secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var types []string
+	for _, tok := range toks {
+		types = append(types, tok.TokenType)
+	}
+	if got := strings.Join(types, " "); got != "VAR EQ VAR DOT VAR" {
+		t.Fatalf("tokens = %s", got)
+	}
+	if dbs, ok := OpaqueTextDatabases(e, "UPDATE a = 1 WHERE phys /*+ x */ . secret = 1"); !ok || len(dbs) != 1 || dbs[0] != "phys" {
+		t.Fatalf("OpaqueTextDatabases = %v, %v", dbs, ok)
 	}
 }

@@ -1130,6 +1130,17 @@ func tokenizeRaw(e Engine, sql string) ([]rawToken, error) {
 	if err := json.Unmarshal(toksAST, &toks); err != nil {
 		return nil, fmt.Errorf("engine: decode tokens: %w", err)
 	}
+	// ClickHouse reads `/*+ … */` as an ordinary block comment; Polyglot
+	// emits it as a HINT token, which would separate tokens ClickHouse sees
+	// as adjacent (`(/*+ c */ TABLE t)`, `phys /*+ c */ . t`). Drop it like
+	// any other comment.
+	kept := toks[:0]
+	for _, tok := range toks {
+		if tok.TokenType != "HINT" {
+			kept = append(kept, tok)
+		}
+	}
+	toks = kept
 	cursor := newTokenStream(sql)
 	for i := range toks {
 		start, end, ok := cursor.byteRange(toks[i].Span.Start, toks[i].Span.End)
@@ -1277,7 +1288,7 @@ func rawTableNameTok(tok rawToken) bool {
 	switch tok.TokenType {
 	case "VAR", "QUOTED_IDENTIFIER", "IDENTIFIER":
 		return true
-	case "STRING", "NUMBER", "DOLLAR_STRING", "HEREDOC_STRING", "HEREDOC_STRING_ALTERNATIVE":
+	case "STRING", "NUMBER", "DOLLAR_STRING", "HEREDOC_STRING", "HEREDOC_STRING_ALTERNATIVE", "HINT":
 		return false
 	}
 	return identifierWordText(tok.Text)
@@ -1352,8 +1363,14 @@ func scanTableRefs(toks []rawToken, sub CommandSub) ([]tableRefSpan, bool) {
 	}
 	switch sub {
 	case CmdAlterUpdate:
-		span, _, ok := parseRawTableName(toks, start)
-		if !ok {
+		// ALTER TABLE [IF EXISTS] [db.]name [ON CLUSTER c] <action> …: skip
+		// IF EXISTS, which rawTableNameTok would otherwise read as the
+		// table, and require an action keyword (or ON) after the name.
+		if start+1 < len(toks) && unquotedWord(toks[start], "IF") && unquotedWord(toks[start+1], "EXISTS") {
+			start += 2
+		}
+		span, next, ok := parseRawTableName(toks, start)
+		if !ok || next >= len(toks) || !alterActionStart(toks[next]) {
 			return nil, false
 		}
 		return []tableRefSpan{span}, true
@@ -1395,6 +1412,25 @@ func scanTableRefs(toks []rawToken, sub CommandSub) ([]tableRefSpan, bool) {
 		return nil, false
 	}
 	return out, true
+}
+
+func unquotedWord(tok rawToken, word string) bool {
+	return tok.TokenType != "QUOTED_IDENTIFIER" && strings.EqualFold(tok.Text, word)
+}
+
+// alterActionStart reports a token that can follow an ALTER TABLE target: ON
+// (CLUSTER) or the keyword starting an action.
+func alterActionStart(tok rawToken) bool {
+	if tok.TokenType == "QUOTED_IDENTIFIER" {
+		return false
+	}
+	switch strings.ToUpper(tok.Text) {
+	case "ON", "UPDATE", "DELETE", "ADD", "DROP", "MODIFY", "ALTER", "CLEAR", "COMMENT",
+		"RENAME", "MATERIALIZE", "FREEZE", "UNFREEZE", "ATTACH", "DETACH", "REPLACE",
+		"MOVE", "FETCH", "RESET", "REMOVE", "APPLY":
+		return true
+	}
+	return false
 }
 
 // rawCommandTailIsPlain reports whether the tokens after the last RENAME /
