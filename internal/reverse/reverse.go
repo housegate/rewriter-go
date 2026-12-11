@@ -125,14 +125,28 @@ func flexibleSQLRegex(sql string) *regexp.Regexp {
 	return regexp.MustCompile(b.String())
 }
 
+// maxOffsetMapEdits bounds the edit distance buildOffsetMap explores, and
+// maxOffsetMapWork the diagonal steps and snake comparisons it spends. Past
+// either the map is abandoned and "position N" stays in rewritten coordinates,
+// as it does past maxRemapSQL. Without them a padded query whose rewrite drops
+// the padding (a 64 KiB comment) drove D to the padding's length and retained
+// a full V per step, tens of gigabytes (F-c65daeca21). Retained memory is now
+// O(D^2) ints for the active diagonal windows (~8 MiB at the cap) and time is
+// bounded by the work budget.
+const (
+	maxOffsetMapEdits = 1024
+	maxOffsetMapWork  = 32 << 20
+)
+
 // buildOffsetMap returns a byte-position map from rewritten to original via a
 // forward Myers O(ND) diff: result[i] (i in [0,len(rewritten)]) is the byte offset
 // in original corresponding to offset i in rewritten; result[N]=len(original).
 // Positions inside a deleted span collapse to the surrounding equal-range boundary
 // — best-effort but stable enough that "position N" inside a rewritten identifier
 // remaps to the start of the user's original identifier. Faithful port of the C++
-// buildOffsetMap (rewriter-server.cc:144-229). Runtime O((N+M)*D); D is tiny for
-// SQL identifier swaps.
+// buildOffsetMap (rewriter-server.cc:144-229), bounded by maxOffsetMapEdits and
+// maxOffsetMapWork: it returns nil when the diff would exceed either, and the
+// caller then leaves positions unmapped.
 func buildOffsetMap(rewritten, original string) []int {
 	N, M := len(rewritten), len(original)
 	posMap := make([]int, N+1)
@@ -146,17 +160,29 @@ func buildOffsetMap(rewritten, original string) []int {
 		}
 		return posMap
 	}
+	if N-M > maxOffsetMapEdits || M-N > maxOffsetMapEdits {
+		return nil // D >= |N-M|
+	}
 
 	MAX := N + M
-	kIdx := func(k int) int { return k + MAX }
-	V := make([]int, 2*MAX+1)
+	if MAX > maxOffsetMapEdits {
+		MAX = maxOffsetMapEdits
+	}
+	// V covers diagonals [-MAX-1, MAX+1]; iteration d reads k±1 for |k| <= d.
+	off := MAX + 1
+	kIdx := func(k int) int { return k + off }
+	V := make([]int, 2*MAX+3)
+	// trace[d] keeps V's diagonals [-d, d] as they were before step d; the
+	// backtrack of step d reads only those.
 	var trace [][]int
+	work := 0
 
 	foundD := -1
 	for d := 0; d <= MAX; d++ {
-		snap := make([]int, len(V))
-		copy(snap, V)
+		snap := make([]int, 2*d+1)
+		copy(snap, V[kIdx(-d):kIdx(d)+1])
 		trace = append(trace, snap)
+		work += 2*d + 1
 		done := false
 		for k := -d; k <= d && !done; k += 2 {
 			var x int
@@ -170,6 +196,7 @@ func buildOffsetMap(rewritten, original string) []int {
 			for x < N && y < M && rewritten[x] == original[y] {
 				x++
 				y++
+				work++
 			}
 			V[kIdx(k)] = x
 			if x >= N && y >= M {
@@ -180,18 +207,19 @@ func buildOffsetMap(rewritten, original string) []int {
 		if done {
 			break
 		}
+		if work > maxOffsetMapWork {
+			return nil
+		}
 	}
 
 	if foundD < 0 {
-		for i := 0; i < N; i++ {
-			posMap[i] = M
-		}
-		return posMap
+		return nil // edit distance exceeds maxOffsetMapEdits
 	}
 
 	x, y := N, M
 	for d := foundD; d > 0; d-- {
-		Vp := trace[d]
+		window := trace[d]
+		Vp := func(k int) int { return window[k+d] }
 		k := x - y
 		var down bool
 		switch {
@@ -200,13 +228,13 @@ func buildOffsetMap(rewritten, original string) []int {
 		case k == d:
 			down = false
 		default:
-			down = Vp[kIdx(k-1)] < Vp[kIdx(k+1)]
+			down = Vp(k-1) < Vp(k+1)
 		}
 		prevK := k - 1
 		if down {
 			prevK = k + 1
 		}
-		prevX := Vp[kIdx(prevK)]
+		prevX := Vp(prevK)
 		prevY := prevX - prevK
 		slideStartX := prevX + 1
 		slideStartY := prevY
@@ -248,8 +276,9 @@ var positionRe = regexp.MustCompile(`([Pp]osition\s+)(\d+)`)
 
 // remapErrorPositions rewrites "position N" byte references (1-based) in err from
 // rewritten coordinates to original coordinates via posMap. An N==0 or N past the
-// rewritten length is left untouched (probably not a SQL position). Mirrors the
-// C++ remapErrorPositions (rewriter-server.cc:244-273).
+// rewritten length is left untouched (probably not a SQL position), and so is
+// every position when posMap is nil (buildOffsetMap gave up). Mirrors the C++
+// remapErrorPositions (rewriter-server.cc:244-273).
 func remapErrorPositions(err string, posMap []int) string {
 	if len(posMap) <= 1 {
 		return err
@@ -292,9 +321,11 @@ func Invert(message, originalSQL, rewrittenSQL string, tableRewrites, databaseRe
 	}
 	err := message
 	if rewrittenSQL != "" && rewrittenSQL != originalSQL {
-		if len(rewrittenSQL) <= maxRemapSQL && len(originalSQL) <= maxRemapSQL {
-			posMap := buildOffsetMap(rewrittenSQL, originalSQL)
-			err = remapErrorPositions(err, posMap)
+		// The diff is computed only for a message that names a position.
+		if len(rewrittenSQL) <= maxRemapSQL && len(originalSQL) <= maxRemapSQL && positionRe.MatchString(err) {
+			if posMap := buildOffsetMap(rewrittenSQL, originalSQL); posMap != nil {
+				err = remapErrorPositions(err, posMap)
+			}
 		}
 		err = flexibleSQLReplace(err, rewrittenSQL, originalSQL)
 	}
