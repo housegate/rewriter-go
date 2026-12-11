@@ -3520,3 +3520,28 @@ func TestTableRef_UnmappedDatabaseRefused(t *testing.T) {
 		}
 	}
 }
+
+// An expression kind the object walk did not model (POSITION's str_position,
+// rand) hid a callable IN whose operand is an Identifier query parameter:
+// containsReadBearingNode did not count it, so `in('guess',
+// other_phys.{p:Identifier})` was forwarded as Success and ClickHouse bound any
+// table at execution time (F-fde89b21c0). The modelled carriers answer T2 like
+// any other expression; an unmodelled one refuses.
+func TestTableRef_IdentifierParameterInUnmodelledCarrierIsRefused(t *testing.T) {
+	const msg = "query parameters are not supported in a database or table position"
+	var cases []tablerefCase
+	for _, si := range []bool{false, true} {
+		for _, sql := range []string{
+			"SELECT POSITION('1', toString(in('guess', other_phys.{p:Identifier})))",
+			"SELECT POSITION(toString(in('guess', db1.{p:Identifier})), '1')",
+			"SELECT POSITION('1', toString(notIn('guess', {p:Identifier})))",
+			"SELECT rand(in('guess', db1.{p:Identifier}))",
+			"SELECT rand64(in('guess', db1.{p:Identifier}))",
+			"SELECT POSITION('1', toString('guess' IN other_phys.{p:Identifier}))",
+		} {
+			cases = append(cases, tablerefCase{name: sql, sql: sql, si: si,
+				wantCode: pb.RewriteCode_InvalidRewriteRequest, wantMsg: msg, wantSQL: sql})
+		}
+	}
+	runTablerefCases(t, cases)
+}

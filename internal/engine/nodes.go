@@ -2379,9 +2379,34 @@ func walkExpression(node any, scope readSourceScope, visitor readSourceVisitor) 
 		case "like", "i_like":
 			return walkExpressionFields(body, scope, visitor, kind, "left", "right", "escape")
 		case "cast", "try_cast", "safe_cast":
-			return walkExpressionFields(body, scope, visitor, kind, "this", "format", "default")
+			// The target type is not an expression and holds no table
+			// position: an Identifier parameter there names a type. It is
+			// still refused if it carries a query or a table read.
+			if containsTableReadNode(body["to"]) {
+				return fmt.Errorf("engine: ordered object walk: unmodeled %s field %q contains a read object", kind, "to")
+			}
+			rest := make(map[string]any, len(body))
+			for key, value := range body {
+				if key != "to" {
+					rest[key] = value
+				}
+			}
+			return walkExpressionFields(rest, scope, visitor, kind, "this", "format", "default")
 		case "values":
 			return walkExpressionFields(body, scope, visitor, kind, "rows", "expressions")
+		case "str_position":
+			// POSITION(haystack, needle[, start]) / locate.
+			return walkExpressionFields(body, scope, visitor, kind, "this", "substr", "position", "occurrence")
+		case "rand":
+			return walkExpressionFields(body, scope, visitor, kind, "seed", "lower", "upper")
+		case "parameter", "column":
+			// A query parameter or a column reference is a leaf (a column
+			// may carry a name Polyglot flattened from `db.{p:Identifier}`).
+			// One in a table position is decoded by the IN / table decoders
+			// (T2), and an Identifier parameter anywhere else is refused by
+			// finalize (HasIdentifierParameter). Inside an unmodelled carrier
+			// containsReadBearingNode still counts it.
+			return nil
 		}
 		if binaryExpressionKind(kind) {
 			return walkExpressionFields(body, scope, visitor, kind, "left", "right")
@@ -2905,17 +2930,37 @@ func fields(keys ...string) map[string]bool {
 	return out
 }
 
+// containsReadBearingNode reports whether an unmodelled subtree holds anything
+// that reads a table or binds one at execution time: a query, a table node, a
+// recognized table-reading function, an IN, an Identifier query parameter
+// (bare, or flattened into a qualified name as `db.{p: Identifier}`), or a
+// callable IN over one. An unmodelled carrier holding any of them is refused,
+// so no table position the walk cannot see is forwarded (F-fde89b21c0).
 func containsReadBearingNode(node any) bool {
+	return readBearing(node, true)
+}
+
+// containsTableReadNode is containsReadBearingNode without the Identifier
+// parameter rule, for a subtree that is a data type rather than an
+// expression (a CAST target type).
+func containsTableReadNode(node any) bool {
+	return readBearing(node, false)
+}
+
+func readBearing(node any, parameters bool) bool {
 	switch n := node.(type) {
 	case []any:
 		for _, child := range n {
-			if containsReadBearingNode(child) {
+			if readBearing(child, parameters) {
 				return true
 			}
 		}
 	case map[string]any:
 		if opaqueSubquery(n) {
 			return false
+		}
+		if parameters && identifierParameterNode(n) {
+			return true
 		}
 		for _, key := range []string{NodeSelect, NodeUnion, NodeIntersect, NodeExcept} {
 			if _, ok := n[key].(map[string]any); ok {
@@ -2941,9 +2986,15 @@ func containsReadBearingNode(node any) bool {
 			if _, recognized := decodeNamespaceFunctionRefDetail(function); recognized {
 				return true
 			}
+			args, _ := function["args"].([]any)
+			if _, ok := canonicalCallableInName(functionName(function)); ok && len(args) == 2 {
+				if kind, _ := decodeInOperand(args[1], false); kind != inOperandValue {
+					return true
+				}
+			}
 		}
 		for _, child := range n {
-			if containsReadBearingNode(child) {
+			if readBearing(child, parameters) {
 				return true
 			}
 		}
@@ -3036,6 +3087,23 @@ func tableFunctionArgValue(arg any) (string, namespaceValueOrigin, bool) {
 		return name, namespaceValueIdentifier, true
 	}
 	return "", namespaceValueUnknown, false
+}
+
+// identifierParameterNode reports an Identifier-typed query parameter node
+// (`{p:Identifier}`), a name Polyglot flattened from a qualified
+// `db.{p:Identifier}`, or a node already marked as one. A value parameter
+// (`{p:String}`) is not one.
+func identifierParameterNode(m map[string]any) bool {
+	if opaque, _ := m[opaqueIdentifierParameterKey].(bool); opaque {
+		return true
+	}
+	if p, ok := m["parameter"].(map[string]any); ok {
+		return p["expression"] == "Identifier"
+	}
+	if _, parameter := m["parameter"]; parameter {
+		return false
+	}
+	return unresolvedIdentifierNode(m)
 }
 
 // Polyglot preserves a fully dynamic {x:Identifier} as a parameter node, but
