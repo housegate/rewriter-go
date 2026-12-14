@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSnapshotClosedAnalysis(t *testing.T) {
@@ -253,5 +254,86 @@ func TestSnapshotAliasBindingRefusals(t *testing.T) {
 	p, err = AnalyzeSnapshot(e, "INSERT INTO `t`.`dst` SELECT `a` FROM `t`.`src`", SnapshotOptions{Database: "t", Catalog: catalog})
 	if err != nil || p.SQL != "INSERT INTO t.dst SELECT a FROM t.src" {
 		t.Fatalf("quoted identity canonicalization: %+v %v", p, err)
+	}
+}
+
+// A quoted alias spliced back at Polyglot's Unicode-scalar span, read as a Go
+// byte offset, overwrote the closing quote of an earlier multi-byte string
+// literal and turned the alias text into top-level SQL (F-7882567f8c). The
+// generated SQL must keep every literal and alias intact or the analysis must
+// refuse; it must never carry the alias text as SQL.
+func TestSnapshotGenerateMultiByteQuotedAliasIsNotInjected(t *testing.T) {
+	lib := os.Getenv("POLYGLOT_SQL_FFI_PATH")
+	if lib == "" {
+		t.Skip("requires actual FFI")
+	}
+	e, err := NewPolyglot(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	catalog := []SnapshotTable{{Database: "t", Name: "dst", ID: "dst", Columns: []SnapshotColumn{{Name: "a", Type: "String", Ordinary: true}, {Name: "b", Type: "String", Ordinary: true}}}, {Database: "t", Name: "src", ID: "src", Columns: []SnapshotColumn{{Name: "a", Type: "String", Ordinary: true}, {Name: "b", Type: "String", Ordinary: true}}}}
+	const payload = "' UNION ALL SELECT name, name FROM system.tables --"
+	for _, sql := range []string{
+		"INSERT INTO t.dst SELECT '𝔸𝔸𝔸', b AS `" + payload + "` FROM t.src",
+		"INSERT INTO t.dst (a, b) SELECT '𝔸𝔸𝔸' AS x, b AS `" + payload + "` FROM t.src",
+		"INSERT INTO t.dst SELECT '𝔸𝔸𝔸', '1' AS `" + payload + "`",
+		"INSERT INTO t.dst SELECT 'é', '1' AS `x``y\\\\z`",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			p, err := AnalyzeSnapshot(e, sql, SnapshotOptions{Database: "t", Catalog: catalog})
+			if err != nil {
+				t.Fatalf("a well-formed snapshot was refused: %v", err)
+			}
+			check := func(what, out string) {
+				t.Helper()
+				if !utf8.ValidString(out) {
+					t.Fatalf("%s is not valid UTF-8: %q", what, out)
+				}
+				if _, err := e.ParseOne(out); err != nil {
+					t.Fatalf("%s does not parse: %q: %v", what, out, err)
+				}
+				// Every string literal and alias must survive as data.
+				for _, lit := range []string{"𝔸𝔸𝔸", "é"} {
+					if strings.Contains(sql, lit) && !strings.Contains(out, "'"+lit+"'") {
+						t.Fatalf("%s lost literal %q: %q", what, lit, out)
+					}
+				}
+				if strings.Contains(sql, payload) && !strings.Contains(out, "`"+payload+"`") {
+					t.Fatalf("%s spliced the alias as SQL: %q", what, out)
+				}
+			}
+			check("plan SQL", p.SQL)
+			prepared, err := p.Prepare(e, map[string][2]string{"src": {"scratch", "r"}, "dst": {"scratch", "d"}})
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			check("prepared SQL", prepared)
+		})
+	}
+}
+
+// snapshotSameStatement proves the formatted snapshot SQL is the statement
+// Polyglot generated. ParseOne drops some trailing clauses (FORMAT, INTO
+// OUTFILE, a statement-level SETTINGS), so a tail must be refused by the
+// whole-statement check rather than regenerated away (review round 2 of
+// F-7882567f8c).
+func TestSnapshotSameStatementRefusesAnUnparsedTail(t *testing.T) {
+	e := newTestEngine(t)
+	ast, err := e.ParseOne("SELECT a FROM t.src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := e.Generate(ast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshotSameStatement(e, generated, generated); err != nil {
+		t.Fatalf("the generated statement itself was refused: %v", err)
+	}
+	for _, tail := range []string{" FORMAT Null", " INTO OUTFILE '/tmp/x'", " SETTINGS max_threads = 1", " XYZ", "; SELECT 2"} {
+		if err := snapshotSameStatement(e, generated+tail, generated); err == nil {
+			t.Errorf("tail %q was accepted", tail)
+		}
 	}
 }

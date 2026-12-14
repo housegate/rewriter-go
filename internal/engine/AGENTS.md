@@ -13,7 +13,7 @@
 | SELECT table walking | `nodes.go` | CTE-aware collection and table rewrites |
 | Write/DDL classification | `writes.go` | Structured vs raw write nodes and rewrite slots |
 | DB/global/grant/object helpers | `dblevel.go`, `global.go`, `grant.go`, `objtarget.go` | Statement-family AST handling; GRANT/REVOKE uses generic-dialect recovery |
-| Parser guard | `guard.go` | Bracket nesting limit before polyglot parse |
+| Parser guard | `guard.go` | Bracket nesting limit before polyglot parse (counted on Polyglot's own bracket tokens) |
 | Streamed `INSERT … FORMAT Values` | `streamed_values.go` | Same-length stand-in parse for the row-less form Polyglot refuses; `ParseOne` and `DiffSQL` fall back to it only after Polyglot's own parse fails |
 | Inline `INSERT … FORMAT Values <rows>` | `streamed_values.go` | `inlineFormatValues`: Polyglot parses the rows like VALUES rows; both gates treat the statement as its VALUES form (generated as `VALUES`), and a comment after the format name is refused because ClickHouse reads it as row data |
 | Inline Values data | `streamed_values.go` | `valuesDataStart`: where ClickHouse starts reading inline rows as Values data (after the `FORMAT Values` name; at the first row's `(` after `VALUES`, ); the opaque `(cols) SETTINGS …` text from its SETTINGS keyword on (`opaqueInsertTextStart`, up to a non-Values format name); `CheckParsedInFull` admits only whitespace between the tokens there, in every mode (#75, #77, #84) |

@@ -40,7 +40,10 @@ func TestSnapshotPrepareWholeDeadline(t *testing.T) {
 	}
 	defer e.Close()
 	// Warm the actual parser/generator outside the timed dispatch. A premature
-	// refusal is a test failure; both successful Generate calls must be reached.
+	// refusal is a test failure; both stages' Generate calls must be reached.
+	// Each stage generates its SQL and then regenerates the reparsed output to
+	// prove the canonical splice denotes the same statement, so the analysis
+	// stage makes calls 1-2 and Prepare makes calls 3-4.
 	ast, err := e.ParseOne("SELECT 7")
 	if err != nil {
 		t.Fatal(err)
@@ -65,12 +68,12 @@ func TestSnapshotPrepareWholeDeadline(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			wrapped := &snapshotDeadlineEngine{Engine: e, afterGenerate: func(n int) {
-				if mode == "caller_cancel" && n == 2 {
+				if mode == "caller_cancel" && n == 4 {
 					cancel()
 				}
 				// Each stage fits the profile individually; their sum does not.
 				// Resetting the budget between analysis and Prepare must also fail.
-				if mode == "profile_deadline" {
+				if mode == "profile_deadline" && n%2 == 1 {
 					time.Sleep(600 * time.Millisecond)
 				}
 			}}
@@ -79,7 +82,7 @@ func TestSnapshotPrepareWholeDeadline(t *testing.T) {
 				Catalog: []*pb.SnapshotQueryCatalogTable{{Database: "tenant", Table: "copy", TableId: "0x" + strings.Repeat("1", 64), SchemaHash: "0x" + strings.Repeat("2", 64), Columns: []*pb.SnapshotQueryColumn{{Name: "value", Type: "Int64", Generation: pb.SnapshotQueryColumnGeneration_SNAPSHOT_QUERY_COLUMN_GENERATION_ORDINARY}}}},
 			}}
 			got := prepareSnapshot(ctx, wrapped, map[string]string{"dispatch-fixture": string(raw)}, r)
-			if wrapped.generated != 2 {
+			if wrapped.generated != 4 {
 				t.Fatalf("Prepare generation not reached: calls=%d response=%v", wrapped.generated, got)
 			}
 			if mode == "success_control" {
@@ -91,7 +94,7 @@ func TestSnapshotPrepareWholeDeadline(t *testing.T) {
 			if got.Code != pb.SnapshotQueryCode_INVALID_INPUT || got.Message != "snapshot query execution deadline exceeded" || got.ContractVersion != 1 || got.QueryProfileId != "dispatch-fixture" || got.SelectSql != "" || got.TargetTableId != "" || len(got.TargetColumns) != 0 || len(got.ReadTableIds) != 0 {
 				t.Fatalf("expired Prepare returned executable fields or wrong refusal: %v", got)
 			}
-			t.Logf("%s reached both actual Generate calls and refused with empty executable fields", mode)
+			t.Logf("%s reached both stages' actual Generate calls and refused with empty executable fields", mode)
 		})
 	}
 }

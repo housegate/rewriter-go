@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Polyglot retains identifier spans but numeric nodes carry only text. Match the
@@ -12,29 +13,23 @@ import (
 // before normalization, so a parser that rounds/drops/reorders a token refuses.
 // This is fidelity validation, never statement admission: the typed closed walk
 // independently admits every node and every semantic field.
-func bindSnapshotLexemes(root snapshotObject, raw AST, sql string) error {
-	var tokens []struct {
-		Type string                   `json:"token_type"`
-		Text string                   `json:"text"`
-		Span struct{ Start, End int } `json:"span"`
-	}
-	if err := json.Unmarshal(raw, &tokens); err != nil {
-		return snapshotStatement
-	}
+//
+// tokens are tokenizeRaw's, whose spans are Go byte offsets into sql.
+func bindSnapshotLexemes(root snapshotObject, tokens []rawToken, sql string) error {
 	for i, t := range tokens {
-		if t.Type == "PLUS" {
+		if t.TokenType == "PLUS" {
 			j := i + 1
-			for j < len(tokens) && tokens[j].Type == "L_PAREN" {
+			for j < len(tokens) && tokens[j].TokenType == "L_PAREN" {
 				j++
 			}
-			if j >= len(tokens) || tokens[j].Type != "NUMBER" {
+			if j >= len(tokens) || tokens[j].TokenType != "NUMBER" {
 				return snapshotSyntax
 			}
 		}
-		if t.Type == "NUMBER" {
+		if t.TokenType == "NUMBER" {
 			signs := 0
 			for j := i - 1; j >= 0; j-- {
-				typ := tokens[j].Type
+				typ := tokens[j].TokenType
 				if typ == "PLUS" || typ == "DASH" {
 					signs++
 					continue
@@ -54,14 +49,14 @@ func bindSnapshotLexemes(root snapshotObject, raw AST, sql string) error {
 		if t.Span.Start < 0 || t.Span.End < t.Span.Start || t.Span.End > len(sql) {
 			return snapshotLiteral
 		}
-		if t.Type == "NUMBER" {
+		if t.TokenType == "NUMBER" {
 			lex := sql[t.Span.Start:t.Span.End]
 			if lex != t.Text {
 				return snapshotLiteral
 			}
 			numbers = append(numbers, lex)
 		}
-		switch t.Type {
+		switch t.TokenType {
 		case "PLACEHOLDER", "PARAMETER", "L_BRACE":
 			return snapshotParameter
 		}
@@ -186,36 +181,59 @@ func snapshotNormalizeIdentifiers(e Engine, root snapshotObject) {
 // The pinned generator spells an ALL inner join as INNER ALL JOIN. Canonical
 // snapshot SQL uses ALL INNER JOIN. This post-validation formatter acts only
 // on lexer-classified keyword tokens, never on strings or identifiers.
+//
+// Polyglot token spans count Unicode scalars, so every splice goes through
+// tokenizeRaw's byte spans; a quoted identifier is re-quoted by
+// quoteIdentifierSQL (which ClickHouse decodes back to exactly the name). The
+// result must then denote the same statement Polyglot generated: it is parsed
+// and regenerated, and anything else is refused, so no splice can turn
+// identifier or literal text into SQL (F-7882567f8c).
 func generateSnapshot(e Engine, ast AST) (string, error) {
-	sql, err := e.Generate(ast)
+	generated, err := e.Generate(ast)
 	if err != nil {
 		return "", err
 	}
-	raw, err := e.Tokenize(sql)
+	ts, err := tokenizeRaw(e, generated)
 	if err != nil {
 		return "", err
 	}
-	var ts []struct {
-		Text string                   `json:"text"`
-		Type string                   `json:"token_type"`
-		Span struct{ Start, End int } `json:"span"`
-	}
-	if err = json.Unmarshal(raw, &ts); err != nil {
-		return "", err
-	}
+	sql := generated
 	for i := len(ts) - 1; i >= 0; i-- {
-		if ts[i].Type == "QUOTED_IDENTIFIER" {
-			text := strings.ReplaceAll(ts[i].Text, "\\", "\\\\")
-			text = strings.ReplaceAll(text, "`", "\\`")
-			sql = sql[:ts[i].Span.Start] + "`" + text + "`" + sql[ts[i].Span.End:]
+		if ts[i].TokenType == "QUOTED_IDENTIFIER" {
+			sql = sql[:ts[i].Span.Start] + quoteIdentifierSQL(ts[i].Text) + sql[ts[i].Span.End:]
 			continue
 		}
-		if i+2 < len(ts) && ts[i].Type == "INNER" && ts[i+1].Type == "ALL" && ts[i+2].Type == "JOIN" {
+		if i+2 < len(ts) && ts[i].TokenType == "INNER" && ts[i+1].TokenType == "ALL" && ts[i+2].TokenType == "JOIN" {
 			start, end := ts[i].Span.Start, ts[i+1].Span.End
 			sql = sql[:start] + "ALL INNER" + sql[end:]
 		}
 	}
+	if err := snapshotSameStatement(e, sql, generated); err != nil {
+		return "", err
+	}
 	return sql, nil
+}
+
+// snapshotSameStatement fails closed unless sql parses in full as one
+// statement that Polyglot regenerates to exactly generated.
+func snapshotSameStatement(e Engine, sql, generated string) error {
+	if !utf8.ValidString(sql) {
+		return snapshotSyntax
+	}
+	reparsed, err := e.ParseOne(sql)
+	if err != nil {
+		return snapshotSyntax
+	}
+	// ParseOne drops some trailing clauses (INTO OUTFILE, FORMAT, …), which
+	// would then regenerate away: the whole text must be the statement.
+	if err := CheckParsedInFull(e, sql, reparsed); err != nil {
+		return snapshotSyntax
+	}
+	regenerated, err := e.Generate(reparsed)
+	if err != nil || regenerated != generated {
+		return snapshotSyntax
+	}
+	return nil
 }
 
 // Materialize the original AST once in lexical order, including unused CTEs.

@@ -931,3 +931,58 @@ func TestTableRef_ShowSettingsSkipAndTableSettingNames(t *testing.T) {
 	}
 	runTablerefCases(t, cases)
 }
+
+// aliasInProjectionDecls declare {N} as a projection alias of the IN's own
+// SELECT with value {V}.
+var aliasInProjectionDecls = []struct{ name, sql string }{
+	{"projection same scope", "SELECT a, {V} AS {N} FROM db1.o WHERE {P}"},
+	{"projection after a cross join", "SELECT {V} AS {N}, x FROM (SELECT 1 AS secret) AS other_phys CROSS JOIN (SELECT 'guess' AS x) WHERE {P}"},
+	{"projection shadows a constant with", "WITH 1 AS {N} SELECT a, {V} AS {N} FROM db1.o WHERE {P}"},
+	{"projection in having", "SELECT a, {V} AS {N} FROM db1.o GROUP BY a HAVING {P}"},
+}
+
+// TestTableRef_IdentifierProjectionAliasIsNotAnInBinding checks that a
+// projection alias whose value is an identifier does not bind an IN operand
+// of its name, like an identifier-valued WITH alias: ClickHouse resolves the
+// operand through it to the table the identifier names, so leaving it
+// unrewritten read another tenant's, a protected or an SI physical table
+// (F-dc1c854895, X-f1aeaa35be). The answer must equal the answer with the
+// alias renamed.
+func TestTableRef_IdentifierProjectionAliasIsNotAnInBinding(t *testing.T) {
+	e := newEngine(t)
+	for ctxName, opts := range aliasInContexts() {
+		for _, si := range []bool{false, true} {
+			for _, decl := range aliasInProjectionDecls {
+				for _, v := range append([]string{"other_phys.secret", "b"}, aliasInIdentifierValues...) {
+					for _, name := range aliasInNames {
+						for _, pred := range aliasInPredicates {
+							sql := strings.ReplaceAll(decl.sql, "{V}", v)
+							runAliasInMetamorphic(t, e, ctxName, opts(si), si, decl.name, sql, name, pred)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// A projection alias binds an IN operand only outside its own defining
+// expression and outside JOIN conditions: there the operand is a table like
+// any other.
+func TestTableRef_ProjectionAliasOutsideItsBindingClauses(t *testing.T) {
+	e := newEngine(t)
+	for ctxName, opts := range aliasInContexts() {
+		for _, si := range []bool{false, true} {
+			for _, decl := range []struct{ name, sql string }{
+				{"own expression", "SELECT a, ({P}) AS {N} FROM db1.o"},
+				{"join condition", "SELECT a, 1 AS {N} FROM db1.o JOIN db1.p AS j ON {P}"},
+			} {
+				for _, name := range aliasInNames {
+					for _, pred := range aliasInPredicates {
+						runAliasInMetamorphic(t, e, ctxName, opts(si), si, decl.name, decl.sql, name, pred)
+					}
+				}
+			}
+		}
+	}
+}
