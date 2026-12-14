@@ -112,6 +112,7 @@ func (s *Service) RewriteErrorMessage(ctx context.Context, req *pb.RewriteErrorM
 	// rewritten statement and can name physical databases, tables and remote
 	// hosts, so it is returned only once inverted and free of them.
 	if ctx.Err() != nil || len(req.GetRedactedLiterals()) > 0 || strings.TrimSpace(req.GetSql()) == "" ||
+		(req.GetRefuseMetadataAccess() && req.ExecutedSql == nil) ||
 		(req.ExecutedSql != nil && strings.TrimSpace(req.GetExecutedSql()) == "") {
 		return withhold("unsafe execution context")
 	}
@@ -128,7 +129,7 @@ func (s *Service) RewriteErrorMessage(ctx context.Context, req *pb.RewriteErrorM
 	if reverse.MentionsHidden(inverted, identifiers, literals) {
 		return withhold("physical name remained")
 	}
-	out.ExecutionContextApplied = req.ExecutedSql != nil || req.GetRefuseMetadataAccess()
+	out.ExecutionContextApplied = req.ExecutedSql != nil
 	out.ErrorAfterRewrite = inverted
 	return out, nil
 }

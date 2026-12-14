@@ -203,13 +203,19 @@ func TestErrorExecutionContext(t *testing.T) {
 	if err != nil || !got.GetExecutionContextApplied() || got.GetErrorAfterRewrite() != "query failed" {
 		t.Fatalf("valid context: %v %v", got, err)
 	}
+	req.RefuseMetadataAccess = true
+	got, err = svc.RewriteErrorMessage(ctx, req)
+	if err != nil || !got.GetExecutionContextApplied() || got.GetErrorAfterRewrite() != "query failed" {
+		t.Fatalf("verified metadata-policy replay: %v %v", got, err)
+	}
 	for _, tc := range []*pb.RewriteErrorMessageRequest{
 		{},
 		{Sql: "   "},
 		{Sql: "SELECT 2", ExecutedSql: &sql},
 		{Sql: sql, ExecutedSql: new(string)},
 		{Sql: sql, RedactedLiterals: []string{"fixture-secret"}},
-		{Sql: "SELECT * FROM system.tables", RefuseMetadataAccess: true},
+		{Sql: sql, RefuseMetadataAccess: true},
+		{Sql: "SELECT * FROM system.tables", ExecutedSql: proto.String("SELECT * FROM system.tables"), RefuseMetadataAccess: true},
 	} {
 		tc.ErrorMessage = "partial fixture-sec"
 		r, err := svc.RewriteErrorMessage(ctx, tc)
