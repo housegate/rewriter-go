@@ -166,6 +166,7 @@ func TestMaterializeRefusesOpaqueAndBareFunctions(t *testing.T) {
 	s := &Service{engine: newEngine(t)}
 	for _, sql := range []string{
 		"SELECT arrayMap(rand32, [1])",
+		"ALTER TABLE t ADD COLUMN today Array(UInt32) DEFAULT arrayMap(rand32, [1])",
 		"SELECT arrayMap(`rand32`, [1])",
 		`SELECT arrayMap("rand32", [1])`,
 		"SELECT * APPLY(`rand`) FROM t",
@@ -175,6 +176,20 @@ func TestMaterializeRefusesOpaqueAndBareFunctions(t *testing.T) {
 		resp, err := s.MaterializeSQL(context.Background(), &pb.MaterializeSQLRequest{Sql: sql})
 		if err != nil || resp.GetCode() == pb.MaterializeCode_MaterializeSuccess || len(resp.GetReplacements()) != 0 {
 			t.Fatalf("expected atomic refusal for %.40s: %v %v", sql, resp.GetCode(), err)
+		}
+	}
+}
+
+func TestMaterializeColumnDefinitions(t *testing.T) {
+	s := &Service{engine: newEngine(t)}
+	for _, sql := range []string{
+		"ALTER TABLE t ADD COLUMN today Date",
+		"ALTER TABLE t ADD COLUMN rand UInt64",
+		"ALTER TABLE t ADD COLUMN `any` String",
+	} {
+		resp, err := s.MaterializeSQL(context.Background(), &pb.MaterializeSQLRequest{Sql: sql})
+		if err != nil || resp.GetCode() != pb.MaterializeCode_MaterializeSuccess || resp.GetSqlAfterMaterialization() != sql || len(resp.GetReplacements()) != 0 {
+			t.Errorf("column definition changed for %q: %v %v", sql, resp, err)
 		}
 	}
 }
