@@ -41,6 +41,11 @@ func MaterializeNonDeterminism(ast AST, inputs MaterializationInputs) (Materiali
 		return MaterializationResult{}, fmt.Errorf("engine: decode materialization AST: %w", err)
 	}
 
+	if insert, ok := root[NodeInsert].(map[string]any); ok {
+		if rows, _ := insert["values"].([]any); len(rows) > 4096 {
+			return MaterializationResult{}, fmt.Errorf("engine: VALUES row budget exceeded: %w", ErrMaterializationUnsupported)
+		}
+	}
 	m := materializer{inputs: inputs}
 	if err := m.walk(root); err != nil {
 		return MaterializationResult{}, err
@@ -71,6 +76,16 @@ type materializeValueFunc func(string) (map[string]any, string, string, error)
 func (m *materializer) walk(node any) error {
 	switch n := node.(type) {
 	case map[string]any:
+		// Opaque SQL cannot be certified, even if other expressions have
+		// already been successfully materialized.
+		for _, key := range []string{NodeCommand, NodeRaw, "Raw"} {
+			if _, ok := n[key]; ok {
+				return fmt.Errorf("engine: opaque SQL: %w", ErrMaterializationUnsupported)
+			}
+		}
+		if opaqueSubquery(n) {
+			return fmt.Errorf("engine: opaque subquery: %w", ErrMaterializationUnsupported)
+		}
 		if randNode, ok := n["rand"]; ok {
 			replacement, record, err := m.materializeRandNode("rand", randNode)
 			if err != nil {
@@ -179,8 +194,20 @@ func (m *materializer) materializeRandNode(name string, node any) (map[string]an
 }
 
 func (m *materializer) materializeColumnPseudoFunction(column map[string]any) (map[string]any, MaterializedReplacement, bool, error) {
-	name, ok := bareColumnName(column)
-	if !ok || strings.ToLower(name) != "current_timestamp" {
+	// Polyglot includes a null table for unqualified expressions. ADD
+	// COLUMN definitions omit the key. The walker still visits their defaults.
+	if !hasNullKey(column, "table") {
+		return nil, MaterializedReplacement{}, false, nil
+	}
+	// Higher-order calls resolve quoted names too. Only unquoted
+	// CURRENT_TIMESTAMP is a pseudo-function we can replace here.
+	ident, _ := column["name"].(map[string]any)
+	name, _ := ident["name"].(string)
+	quoted, _ := ident["quoted"].(bool)
+	if quoted || !strings.EqualFold(name, "current_timestamp") {
+		if isKnownNondeterministic(strings.ToLower(name)) {
+			return nil, MaterializedReplacement{}, false, fmt.Errorf("engine: bare volatile reference: %w", ErrMaterializationUnsupported)
+		}
 		return nil, MaterializedReplacement{}, false, nil
 	}
 	replacement, literalSQL, valueType, err := m.materializeNow(name)
@@ -213,6 +240,9 @@ func (m *materializer) materializeSpecialNode(name string, node any, materialize
 
 func (m *materializer) materializeFunction(fn map[string]any) (map[string]any, MaterializedReplacement, bool, error) {
 	name, _ := fn["name"].(string)
+	if strings.Contains(name, "\\") {
+		return nil, MaterializedReplacement{}, false, fmt.Errorf("engine: ambiguous function name: %w", ErrMaterializationUnsupported)
+	}
 	normalized := strings.ToLower(name)
 	if !isKnownNondeterministic(normalized) {
 		return nil, MaterializedReplacement{}, false, nil

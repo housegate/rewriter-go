@@ -2,6 +2,7 @@ package rewriter
 
 import (
 	"context"
+	"strings"
 
 	"github.com/housegate/rewriter-go/internal/engine"
 	"github.com/housegate/rewriter-go/internal/nameresolve"
@@ -94,19 +95,12 @@ func rewriteRefusingMetadata(e engine.Engine, sql string, opts []*pb.RewriteOpti
 	return resp
 }
 
-// RewriteErrorMessage inverts physical names in a ClickHouse error message
-// back to the logical names the client used. Stateless: the forward maps
-// are re-derived by re-running the rewrite on req.Sql + req.Options (error
-// paths are rare; one extra parse per exception is acceptable). When the
-// forward rewrite is non-Success, fails internally, or
-// sql/message is empty, the message passes through unchanged (the method
-// never returns a non-nil error — best-effort inversion must not break
-// the exception path), mirroring NativeRewriter's non-Success passthrough
-// and the C++ doRewriteErrorMessage semantics.
-func (s *Service) RewriteErrorMessage(_ context.Context, req *pb.RewriteErrorMessageRequest) (*pb.RewriteErrorMessageResponse, error) {
+// RewriteErrorMessage returns only verified inversions. Never expose a
+// parser error, a partial credential, or an error for a different rewrite.
+func (s *Service) RewriteErrorMessage(ctx context.Context, req *pb.RewriteErrorMessageRequest) (*pb.RewriteErrorMessageResponse, error) {
 	msg := req.GetErrorMessage()
-	out := &pb.RewriteErrorMessageResponse{Code: pb.RewriteCode_Success, ErrorAfterRewrite: msg}
-	if msg == "" || req.GetSql() == "" {
+	out := &pb.RewriteErrorMessageResponse{Code: pb.RewriteCode_Success}
+	if msg == "" {
 		return out, nil
 	}
 	withhold := func(reason string) (*pb.RewriteErrorMessageResponse, error) {
@@ -117,15 +111,25 @@ func (s *Service) RewriteErrorMessage(_ context.Context, req *pb.RewriteErrorMes
 	// Fail closed, as rewriter-grpc does: the text was produced for the
 	// rewritten statement and can name physical databases, tables and remote
 	// hosts, so it is returned only once inverted and free of them.
-	resp, err := doRewrite(s.engine, req.GetSql(), req.GetOptions())
-	if err != nil || resp.GetCode() != pb.RewriteCode_Success {
+	if ctx.Err() != nil || len(req.GetRedactedLiterals()) > 0 || strings.TrimSpace(req.GetSql()) == "" ||
+		(req.GetRefuseMetadataAccess() && req.ExecutedSql == nil) ||
+		(req.ExecutedSql != nil && strings.TrimSpace(req.GetExecutedSql()) == "") {
+		return withhold("unsafe execution context")
+	}
+	resp, err := s.Rewrite(ctx, &pb.RewriteSQLRequest{Sql: req.GetSql(), Options: req.GetOptions(), RefuseMetadataAccess: req.GetRefuseMetadataAccess()})
+	if err != nil || resp == nil || resp.GetCode() != pb.RewriteCode_Success || ctx.Err() != nil {
 		return withhold("rewrite failed")
 	}
-	inverted := reverse.Invert(msg, req.GetSql(), resp.GetSqlAfterRewrite(), resp.GetTableRewrites(), resp.GetDatabaseRewrites())
+	executed := resp.GetSqlAfterRewrite()
+	if req.ExecutedSql != nil && req.GetExecutedSql() != executed {
+		return withhold("execution context mismatch")
+	}
+	inverted := reverse.Invert(msg, req.GetSql(), executed, resp.GetTableRewrites(), resp.GetDatabaseRewrites())
 	identifiers, literals := nameresolve.HiddenNames(req.GetOptions())
 	if reverse.MentionsHidden(inverted, identifiers, literals) {
 		return withhold("physical name remained")
 	}
+	out.ExecutionContextApplied = req.ExecutedSql != nil
 	out.ErrorAfterRewrite = inverted
 	return out, nil
 }
