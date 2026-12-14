@@ -154,7 +154,7 @@ func TestMaterializationRejectsUninspectableExpressions(t *testing.T) {
 		`{"command":{"this":"SELECT 1"}}`,
 		`{"alter_table":{"actions":[{"Raw":{"sql":"opaque"}}]}}`,
 		`{"select":{"exprs":[{"raw":{"sql":"opaque"}}]}}`,
-		`{"function":{"name":"arrayMap","args":[{"column":{"name":{"name":"Rand32"}}}]}}`,
+		`{"function":{"name":"arrayMap","args":[{"column":{"name":{"name":"Rand32"},"table":null}}]}}`,
 		`{"function":{"name":"generateRandom","args":[]}}`,
 	} {
 		result, err := MaterializeNonDeterminism(AST(sql), MaterializationInputs{})

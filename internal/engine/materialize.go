@@ -196,7 +196,7 @@ func (m *materializer) materializeRandNode(name string, node any) (map[string]an
 func (m *materializer) materializeColumnPseudoFunction(column map[string]any) (map[string]any, MaterializedReplacement, bool, error) {
 	// Polyglot includes a null table for unqualified expressions. ADD
 	// COLUMN definitions omit the key. The walker still visits their defaults.
-	if table, expression := column["table"]; !expression || table != nil {
+	if !hasNullKey(column, "table") {
 		return nil, MaterializedReplacement{}, false, nil
 	}
 	// Higher-order calls resolve quoted names too. Only unquoted
