@@ -193,3 +193,28 @@ func TestServiceConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestErrorExecutionContext(t *testing.T) {
+	svc := &Service{engine: newEngine(t)}
+	ctx := context.Background()
+	sql := "SELECT 1"
+	req := &pb.RewriteErrorMessageRequest{Sql: sql, ErrorMessage: "query failed", ExecutedSql: &sql}
+	got, err := svc.RewriteErrorMessage(ctx, req)
+	if err != nil || !got.GetExecutionContextApplied() || got.GetErrorAfterRewrite() != "query failed" {
+		t.Fatalf("valid context: %v %v", got, err)
+	}
+	for _, tc := range []*pb.RewriteErrorMessageRequest{
+		{},
+		{Sql: "   "},
+		{Sql: "SELECT 2", ExecutedSql: &sql},
+		{Sql: sql, ExecutedSql: new(string)},
+		{Sql: sql, RedactedLiterals: []string{"fixture-secret"}},
+		{Sql: "SELECT * FROM system.tables", RefuseMetadataAccess: true},
+	} {
+		tc.ErrorMessage = "partial fixture-sec"
+		r, err := svc.RewriteErrorMessage(ctx, tc)
+		if err != nil || r.GetExecutionContextApplied() || r.GetErrorAfterRewrite() != reverse.WithheldMessage || strings.Contains(r.GetMessage(), "fixture-sec") {
+			t.Fatal("unsafe error context not withheld")
+		}
+	}
+}
