@@ -481,6 +481,20 @@ func TestOpaqueParenTableForms(t *testing.T) {
 		"UPDATE a = (table NOT IN (1)) WHERE 1":              false,
 		"UPDATE a = (TABLE `in`) WHERE 1":                    true,
 		"UPDATE a = (table `in`(42, (1, 2))) WHERE 1":        false,
+		// Cursor Bugbot on 02d34c4: IS predicates over a column named `table`.
+		"UPDATE a = (table IS DISTINCT FROM 1) WHERE 1":              false,
+		"UPDATE a = (table is distinct from b) WHERE 1":              false,
+		"UPDATE a = (table IS NOT DISTINCT FROM 1) WHERE 1":          false,
+		"UPDATE a = (table IS UNKNOWN) WHERE 1":                      false,
+		"UPDATE a = (table IS NOT UNKNOWN) WHERE 1":                  false,
+		"UPDATE a = (TABLE is FINAL) WHERE 1":                        true,
+		"UPDATE a = (TABLE is DISTINCT) WHERE 1":                     true,
+		"UPDATE a = (table IS DISTINCT FROM (TABLE secret)) WHERE 1": true,
+		"UPDATE a = (TABLE `is` UNKNOWN) WHERE 1":                    true,
+		"UPDATE a = (TABLE is DISTINCT `FROM` 1) WHERE 1":            true,
+		// ClickHouse has no RLIKE operator: the column reading is a syntax
+		// error, so the word stays the table name's neighbour and is refused.
+		"UPDATE a = (table RLIKE 'x') WHERE 1": true,
 	} {
 		if got := OpaqueTextIsUngoverned(e, text); got != want {
 			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)

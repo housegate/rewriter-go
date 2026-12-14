@@ -516,8 +516,13 @@ func opaqueParenQueryAt(toks []rawToken, i int) bool {
 // as the table, except an operator word (IN, NOT, MOD, …) that continues an
 // expression over a column named `table`: one followed by an operand
 // (`(table IN (1, 2))`, `(table mod 2)`, `(table NOT IN …)`), or a callable IN
-// name followed by `(`. An operator word followed by anything else — `)`,
-// `.`, FINAL, SETTINGS, the end — is the table (`(TABLE mod FINAL)`).
+// name followed by `(`, or IS followed by the predicate words ClickHouse
+// 26.8 accepts after it that are not operands (`IS DISTINCT FROM`, `IS
+// UNKNOWN`; after a table name those words are a syntax error, so the column
+// reading is the only one). An operator word followed by anything else — `)`,
+// `.`, FINAL, SETTINGS, the end — is the table (`(TABLE mod FINAL)`). A word
+// ClickHouse has no operator for, such as RLIKE, stays the table: the column
+// reading is a syntax error there.
 func opaqueTableQueryAt(toks []rawToken, i int) bool {
 	if !opaqueKeyword(toks[i]) || !strings.EqualFold(toks[i].Text, "TABLE") || i+1 >= len(toks) {
 		return false
@@ -534,7 +539,29 @@ func opaqueTableQueryAt(toks []rawToken, i int) bool {
 	if next.TokenType == "QUOTED_IDENTIFIER" || !tableOperatorWord(next.Text) {
 		return true
 	}
-	return i+2 >= len(toks) || !startsOperand(toks[i+2])
+	if i+2 >= len(toks) {
+		return true
+	}
+	if strings.EqualFold(next.Text, "IS") && isPredicateAfterIs(toks, i+2) {
+		return false // `(table IS DISTINCT FROM 1)`, `(table IS UNKNOWN)`
+	}
+	return !startsOperand(toks[i+2])
+}
+
+// isPredicateAfterIs reports, at toks[j] right after IS, an unquoted
+// `DISTINCT FROM` or UNKNOWN: the IS predicates whose next word is not an
+// operand (NOT, NULL, TRUE and FALSE already are).
+func isPredicateAfterIs(toks []rawToken, j int) bool {
+	if !opaqueKeyword(toks[j]) {
+		return false
+	}
+	switch strings.ToUpper(toks[j].Text) {
+	case "UNKNOWN":
+		return true
+	case "DISTINCT":
+		return j+1 < len(toks) && opaqueKeyword(toks[j+1]) && strings.EqualFold(toks[j+1].Text, "FROM")
+	}
+	return false
 }
 
 // startsOperand reports a token that can begin the right-hand side of an
