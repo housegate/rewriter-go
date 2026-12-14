@@ -194,11 +194,18 @@ func (m *materializer) materializeRandNode(name string, node any) (map[string]an
 }
 
 func (m *materializer) materializeColumnPseudoFunction(column map[string]any) (map[string]any, MaterializedReplacement, bool, error) {
-	name, ok := bareColumnName(column)
-	if ok && isKnownNondeterministic(strings.ToLower(name)) && !strings.EqualFold(name, "current_timestamp") {
-		return nil, MaterializedReplacement{}, false, fmt.Errorf("engine: bare volatile reference: %w", ErrMaterializationUnsupported)
+	if column["table"] != nil {
+		return nil, MaterializedReplacement{}, false, nil
 	}
-	if !ok || !strings.EqualFold(name, "current_timestamp") {
+	// Higher-order calls resolve quoted names too. Only unquoted
+	// CURRENT_TIMESTAMP is a pseudo-function we can replace here.
+	ident, _ := column["name"].(map[string]any)
+	name, _ := ident["name"].(string)
+	quoted, _ := ident["quoted"].(bool)
+	if quoted || !strings.EqualFold(name, "current_timestamp") {
+		if isKnownNondeterministic(strings.ToLower(name)) {
+			return nil, MaterializedReplacement{}, false, fmt.Errorf("engine: bare volatile reference: %w", ErrMaterializationUnsupported)
+		}
 		return nil, MaterializedReplacement{}, false, nil
 	}
 	replacement, literalSQL, valueType, err := m.materializeNow(name)

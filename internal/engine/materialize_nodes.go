@@ -46,25 +46,6 @@ func functionArgs(fn map[string]any) []any {
 	return args
 }
 
-func bareColumnName(column map[string]any) (string, bool) {
-	if column["table"] != nil {
-		return "", false
-	}
-	nameNode, ok := column["name"].(map[string]any)
-	if !ok {
-		return "", false
-	}
-	quoted, _ := nameNode["quoted"].(bool)
-	if quoted {
-		return "", false
-	}
-	name, ok := nameNode["name"].(string)
-	if !ok || name == "" {
-		return "", false
-	}
-	return name, true
-}
-
 func isKnownNondeterministic(name string) bool {
 	switch name {
 	case "any",
