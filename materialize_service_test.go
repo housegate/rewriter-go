@@ -143,3 +143,31 @@ func TestServiceMaterializeSQL_failsClosedWhenKnownVolatileUnsupported(t *testin
 		t.Fatalf("sql_after_materialization = %q, want original %q", resp.GetSqlAfterMaterialization(), resp.GetSql())
 	}
 }
+
+func TestMaterializeBudgetBeforeParser(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		ctx context.Context
+		sql string
+	}{
+		{ctx, "SELECT 1"},
+		{context.Background(), strings.Repeat("x", maxMaterializeSQLBytes+1)},
+		{context.Background(), strings.Repeat("()", maxMaterializeParens+1)},
+	} {
+		resp, err := (&Service{}).MaterializeSQL(tc.ctx, &pb.MaterializeSQLRequest{Sql: tc.sql})
+		if err != nil || resp.GetCode() != pb.MaterializeCode_MaterializeInvalidRequest {
+			t.Fatal("expected pre-parser refusal")
+		}
+	}
+}
+
+func TestMaterializeRefusesOpaqueAndBareFunctions(t *testing.T) {
+	s := &Service{engine: newEngine(t)}
+	for _, sql := range []string{"SELECT arrayMap(rand32, [1])", "INSERT INTO t (a) SETTINGS max_threads=1 SELECT rand()", "INSERT INTO t VALUES " + strings.Repeat("(1),", 4096) + "(1)"} {
+		resp, err := s.MaterializeSQL(context.Background(), &pb.MaterializeSQLRequest{Sql: sql})
+		if err != nil || resp.GetCode() == pb.MaterializeCode_MaterializeSuccess || len(resp.GetReplacements()) != 0 {
+			t.Fatalf("expected atomic refusal for %.40s: %v %v", sql, resp.GetCode(), err)
+		}
+	}
+}

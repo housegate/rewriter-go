@@ -77,6 +77,7 @@ func isKnownNondeterministic(name string) bool {
 		"datetimetouuidv7",
 		"fuzzbits",
 		"fuzzquery",
+		"generaterandom",
 		"generaterandomstructure",
 		"generateserialid",
 		"generatesnowflakeid",

@@ -148,3 +148,18 @@ func TestMaterializeNonDeterminism_failsClosed_whenFunctionUnsupported(t *testin
 		t.Fatalf("err = %v, want ErrMaterializationUnsupported", err)
 	}
 }
+
+func TestMaterializationRejectsUninspectableExpressions(t *testing.T) {
+	for _, sql := range []string{
+		`{"command":{"this":"SELECT 1"}}`,
+		`{"alter_table":{"actions":[{"Raw":{"sql":"opaque"}}]}}`,
+		`{"select":{"exprs":[{"raw":{"sql":"opaque"}}]}}`,
+		`{"function":{"name":"arrayMap","args":[{"column":{"name":{"name":"Rand32"}}}]}}`,
+		`{"function":{"name":"generateRandom","args":[]}}`,
+	} {
+		result, err := MaterializeNonDeterminism(AST(sql), MaterializationInputs{})
+		if !errors.Is(err, ErrMaterializationUnsupported) || len(result.Replacements) > 0 {
+			t.Fatalf("%s: got %v", sql, err)
+		}
+	}
+}

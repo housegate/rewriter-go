@@ -10,15 +10,24 @@ import (
 	"github.com/housegate/rewriter-proto/gen/pb"
 )
 
-func (s *Service) MaterializeSQL(_ context.Context, req *pb.MaterializeSQLRequest) (*pb.MaterializeSQLResponse, error) {
-	return doMaterializeSQL(s.engine, req)
+func (s *Service) MaterializeSQL(ctx context.Context, req *pb.MaterializeSQLRequest) (*pb.MaterializeSQLResponse, error) {
+	return materializeWithContext(ctx, s.engine, req)
 }
 
-func (r *NativeRewriter) MaterializeSQL(_ context.Context, req *pb.MaterializeSQLRequest) (*pb.MaterializeSQLResponse, error) {
-	return doMaterializeSQL(r.engine, req)
+func (r *NativeRewriter) MaterializeSQL(ctx context.Context, req *pb.MaterializeSQLRequest) (*pb.MaterializeSQLResponse, error) {
+	return materializeWithContext(ctx, r.engine, req)
 }
 
 func doMaterializeSQL(e engine.Engine, req *pb.MaterializeSQLRequest) (*pb.MaterializeSQLResponse, error) {
+	return materializeWithContext(context.Background(), e, req)
+}
+
+// Bound work before entering the non-interruptible parser. Counting opening
+// parentheses is deliberately conservative (including quoted data).
+const maxMaterializeSQLBytes = 4 << 20
+const maxMaterializeParens = 16384
+
+func materializeWithContext(ctx context.Context, e engine.Engine, req *pb.MaterializeSQLRequest) (*pb.MaterializeSQLResponse, error) {
 	if req == nil {
 		return &pb.MaterializeSQLResponse{
 			Code:                  pb.MaterializeCode_MaterializeInvalidRequest,
@@ -42,6 +51,11 @@ func doMaterializeSQL(e engine.Engine, req *pb.MaterializeSQLRequest) (*pb.Mater
 	}
 	resp.MaterializerProfileId = profileID
 
+	if ctx.Err() != nil || len(sql) > maxMaterializeSQLBytes || strings.Count(sql, "(") > maxMaterializeParens {
+		resp.Code = pb.MaterializeCode_MaterializeInvalidRequest
+		resp.Message = "materialization cancelled or input budget exceeded"
+		return resp, nil
+	}
 	ast, err := e.ParseOne(sql)
 	if err == nil {
 		err = engine.CheckParsedInFull(e, sql, ast)
@@ -49,6 +63,11 @@ func doMaterializeSQL(e engine.Engine, req *pb.MaterializeSQLRequest) (*pb.Mater
 	if err != nil {
 		resp.Code = pb.MaterializeCode_MaterializeSyntaxError
 		resp.Message = err.Error()
+		return resp, nil
+	}
+	if ctx.Err() != nil {
+		resp.Code = pb.MaterializeCode_MaterializeInvalidRequest
+		resp.Message = "materialization cancelled"
 		return resp, nil
 	}
 	result, err := engine.MaterializeNonDeterminism(ast, materializationInputsFromPB(req.GetInputs()))
