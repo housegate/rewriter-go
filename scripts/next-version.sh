@@ -11,13 +11,13 @@ set -euo pipefail
 
 major=${1:-0}
 if ! [[ "$major" =~ ^[0-9]+$ ]]; then
-  echo "error: major must be a non-negative integer, got '$major'" >&2
+  echo "error: major must be a non-negative integer" >&2
   exit 2
 fi
 export TZ=${RELEASE_TZ:-Asia/Shanghai}
 
 today=$(date +%Y-%m-%d)
-latest=$(git tag --list "v${major}.*" --sort=-v:refname | head -1)
+latest=$(git tag --list "v${major}.*" --sort=-v:refname | awk '/^v[0-9]+[.][0-9]+[.][0-9]+$/ && !found { print; found=1 }')
 if [[ -z "$latest" ]]; then
   echo "${major}.1.0"
   exit 0
@@ -26,7 +26,7 @@ fi
 IFS=. read -r _ y z <<<"${latest#v}"
 last_day=$(git for-each-ref --format='%(creatordate:format-local:%Y-%m-%d)' "refs/tags/$latest")
 if [[ "$last_day" == "$today" ]]; then
-  echo "${major}.${y}.$((z + 1))"
+  echo "${major}.${y}.$((10#$z + 1))"
 else
-  echo "${major}.$((y + 1)).0"
+  echo "${major}.$((10#$y + 1)).0"
 fi

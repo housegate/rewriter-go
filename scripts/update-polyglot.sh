@@ -34,7 +34,7 @@ git submodule update --init "$SUBMODULE"
 git -C "$SUBMODULE" fetch --tags --quiet origin
 
 current=$(git -C "$SUBMODULE" describe --tags --always)
-latest=$(git -C "$SUBMODULE" tag --list 'v[0-9]*' --sort=-v:refname | head -1)
+latest=$(git -C "$SUBMODULE" tag --list 'v[0-9]*' --sort=-v:refname | awk '/^v[0-9]+[.][0-9]+[.][0-9]+$/ && !found { print; found=1 }')
 
 if (( check )); then
   echo "current: $current"
