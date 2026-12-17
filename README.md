@@ -145,3 +145,10 @@ See `2026-06-03-native-go-rewriter-design` (internal design doc)
 for the full design: architecture, the polyglot engine seam (incl. the dual-dialect parse
 strategy, §3.1), the parity risk register, the differential-harness validation strategy, and
 the phased build plan. The phase implementation plans are internal design docs as well.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
+
+The polyglot engine under `third_party/polyglot-src` is a git submodule of
+[tobilg/polyglot](https://github.com/tobilg/polyglot) and stays under its own MIT license.
