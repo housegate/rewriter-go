@@ -1,6 +1,10 @@
 package reverse
 
-import "testing"
+import (
+	"runtime"
+	"strings"
+	"testing"
+)
 
 func TestSubstituteIdent(t *testing.T) {
 	cases := []struct{ in, target, repl, want string }{
@@ -51,5 +55,56 @@ func TestFlexibleSQLReplace(t *testing.T) {
 	// no match → unchanged.
 	if got := flexibleSQLReplace("unrelated", "SELECT 1", "x"); got != "unrelated" {
 		t.Errorf("nomatch: %q", got)
+	}
+}
+
+// The whitespace-flexible match compiles a regex as large as the statement,
+// so it runs only when it can match (the message is at least as long as the
+// statement's shortest match) and the statement is within maxRemapSQL. A
+// large failing statement with an ordinary error message must cost no more
+// than reading it.
+func TestFlexibleSQLReplaceCompilesNoRegexItCannotUse(t *testing.T) {
+	allocated := func(f func()) uint64 {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	const budget = 1 << 20
+	token := "SELECT a FROM phys.t WHERE a = 1 "
+	withinCap := strings.Repeat(token, maxRemapSQL/len(token)-1)
+	overCap := strings.Repeat(token, 2*maxRemapSQL/len(token))
+	for name, c := range map[string]struct{ msg, rewritten string }{
+		"message shorter than the statement":  {"Code: 60. Unknown table phys.t", withinCap},
+		"message one byte short":              {strings.Repeat("x", flexibleSQLMinMatch(withinCap)-1), withinCap},
+		"statement over the cap":              {strings.Repeat("y", 3*maxRemapSQL), overCap},
+		"statement over the cap, short error": {"Code: 60. Unknown table phys.t", overCap},
+	} {
+		var got string
+		if n := allocated(func() { got = flexibleSQLReplace(c.msg, c.rewritten, "original") }); n > budget {
+			t.Errorf("%s: allocated %d bytes, want at most %d", name, n, budget)
+		}
+		if got != c.msg {
+			t.Errorf("%s: the message changed", name)
+		}
+	}
+
+	// The match itself is unchanged: verbatim at any size, and flexible in
+	// whitespace and case when the message can hold the statement.
+	if got := flexibleSQLReplace("err: "+overCap+" !", overCap, "original"); got != "err: original !" {
+		t.Errorf("verbatim over the cap: got %d bytes", len(got))
+	}
+	if got := flexibleSQLReplace("err: select\t1\n\nfrom PHYS.t !", "SELECT 1 FROM phys.t", "SELECT 1 FROM t"); got != "err: SELECT 1 FROM t !" {
+		t.Errorf("flexible: %q", got)
+	}
+	if got := flexibleSQLReplace("SELECT 1 FROM phys.t", "SELECT  1   FROM\nphys.t", "SELECT 1 FROM t"); got != "SELECT 1 FROM t" {
+		t.Errorf("message exactly the shortest match: %q", got)
+	}
+	for sql, want := range map[string]int{"": 0, "a": 1, " ": 1, "a  b": 3, " a\t\n b ": 5, "SELECT 1": 8} {
+		if got := flexibleSQLMinMatch(sql); got != want {
+			t.Errorf("flexibleSQLMinMatch(%q) = %d, want %d", sql, got, want)
+		}
 	}
 }

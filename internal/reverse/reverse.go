@@ -100,7 +100,35 @@ func flexibleSQLReplace(s, rewrittenSQL, originalSQL string) string {
 	if i := strings.Index(s, rewrittenSQL); i >= 0 {
 		return s[:i] + originalSQL + s[i+len(rewrittenSQL):]
 	}
+	// The regex costs memory and time in proportion to the statement, so it
+	// is compiled only when it can match and the statement is of a bounded
+	// size: a match is never shorter than the statement with each whitespace
+	// run collapsed to one byte, and past maxRemapSQL the message keeps the
+	// rewritten statement, which the caller's hidden-name check then judges.
+	if len(rewrittenSQL) > maxRemapSQL || len(s) < flexibleSQLMinMatch(rewrittenSQL) {
+		return s
+	}
 	return flexibleSQLRegex(rewrittenSQL).ReplaceAllLiteralString(s, originalSQL)
+}
+
+// flexibleSQLMinMatch returns the length of the shortest text flexibleSQLRegex
+// can match: one byte per non-whitespace byte and one per whitespace run.
+func flexibleSQLMinMatch(sql string) int {
+	n := 0
+	inWS := false
+	for i := 0; i < len(sql); i++ {
+		switch sql[i] {
+		case ' ', '\t', '\n', '\r', '\f', '\v':
+			if !inWS {
+				n++
+			}
+			inWS = true
+		default:
+			n++
+			inWS = false
+		}
+	}
+	return n
 }
 
 // flexibleSQLRegex builds the whitespace-insensitive, case-insensitive regex that
