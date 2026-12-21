@@ -183,11 +183,11 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 	// list: a FORMAT token further on belongs to a query (`… SELECT 1 AS
 	// format FROM t`, `… SELECT format('{}', x)`), whose text is SQL to its
 	// end.
-	// Each setting must also have a plain value, so that nothing between the
+	// Each setting must also be one value, so that nothing between the
 	// SETTINGS keyword and FORMAT can be a query of its own.
 	assignments, next, ok := parseSettingAssignments(toks, settings+1)
 	for _, a := range assignments {
-		ok = ok && a.PlainValue
+		ok = ok && a.OneValue
 	}
 	if ok && next+1 < len(toks) && toks[next].TokenType == "FORMAT" && formatNameIsData(toks[next+1]) {
 		return start, toks[next+1].Span.End, true
@@ -202,44 +202,37 @@ func formatNameIsData(name rawToken) bool {
 	return rawTableNameTok(name) && !formatNameIsValues(name)
 }
 
-// insertDataTailEndsStatement reports text after a data format's name whose
-// first character past whitespace and comments (`--`, `//`, `# `, nested
-// `/* */`) is a semicolon with something other than whitespace after it. A
-// semicolon there reads as the end of the INSERT, which would make the rest
-// a second statement; the tokenizer keeps all of it as one data token, so
-// nothing else would look at it. `FORMAT CSV;` alone, and a semicolon inside
-// data that starts with anything else (`FORMAT CSV 1;2`), are not reported:
-// ClickHouse's ParserInsertQuery takes everything after the name's trailing
-// blanks as data.
-func insertDataTailEndsStatement(tail string) bool {
-	for i := 0; i < len(tail); {
-		switch {
-		case strings.IndexByte(" \t\n\r\f\v", tail[i]) >= 0:
-			i++
-		case strings.HasPrefix(tail[i:], "--"), strings.HasPrefix(tail[i:], "//"),
-			strings.HasPrefix(tail[i:], "# "), strings.HasPrefix(tail[i:], "#!"):
-			for i < len(tail) && tail[i] != '\n' {
-				i++
-			}
-		case strings.HasPrefix(tail[i:], "/*"):
-			depth := 1
-			for i += 2; i < len(tail) && depth > 0; {
-				switch {
-				case strings.HasPrefix(tail[i:], "/*"):
-					depth++
-					i += 2
-				case strings.HasPrefix(tail[i:], "*/"):
-					depth--
-					i += 2
-				default:
-					i++
-				}
-			}
-		default:
-			return tail[i] == ';' && !isClickHouseInsertWhitespace(tail[i+1:])
-		}
+// insertFormatTailIsGrammar classifies what follows the name of a data
+// format (any format but Values) in an INSERT, as ClickHouse 25.8 and 26.8
+// were measured to read it. The tokenizer keeps all of it as one data token,
+// so this is the only look the rewriter takes at it:
+//
+//   - nothing, or anything else, is row data: the server skips blanks and one
+//     newline after the name by raw bytes and inserts the rest, so
+//     `FORMAT CSV ; x`, `FORMAT CSV<LF>;hello`, `FORMAT CSV -- c<LF>abc` and a
+//     non-breaking space before the data are all data, never a statement;
+//   - a `;` directly after the name is a syntax error on the server; it is
+//     accepted here only as a lone terminator;
+//   - `PARALLEL WITH <statement>` and a `SETTINGS` clause are grammar, and
+//     here the server's lexer decides, not raw bytes: it finds the keywords
+//     past any whitespace it skips (the Unicode set included) and past
+//     comments. The second statement of a PARALLEL WITH is executed, and
+//     SETTINGS is parsed whenever the session's
+//     allow_settings_after_format_in_insert is on, which the rewriter cannot
+//     know.
+//
+// It reports the last two cases, which the caller refuses: text the server
+// would parse and the rewriter did not judge. The statement scanner
+// (opaqueSQLTokens) stands in for the server's lexer.
+func insertFormatTailIsGrammar(tail string) bool {
+	if strings.HasPrefix(tail, ";") {
+		return !isClickHouseInsertWhitespace(tail[1:])
 	}
-	return false
+	toks := opaqueSQLTokens(tail, 2)
+	if len(toks) > 0 && toks[0] == "SETTINGS" {
+		return true
+	}
+	return len(toks) == 2 && toks[0] == "PARALLEL" && toks[1] == "WITH"
 }
 
 // formatNameIsValues reports a format name that is Values in any spelling.

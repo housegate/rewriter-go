@@ -285,39 +285,56 @@ func TestOpaqueInsertTextComments(t *testing.T) {
 	}
 }
 
-// After a data format's name a semicolon that is the first character past
-// whitespace and comments ends the INSERT, so anything but whitespace after
-// it is not data. A semicolon inside data that starts with something else is
-// data.
-func TestInsertDataTailEndsStatement(t *testing.T) {
+// What follows a data format's name, as measured on ClickHouse 25.8.32.4 and
+// 26.8.37.168 over the native protocol and HTTP: `PARALLEL WITH <statement>`
+// (found by the server's lexer past whitespace, Unicode whitespace and
+// comments) runs the second statement, a SETTINGS clause is parsed when the
+// session allows settings after the format, a `;` directly after the name is
+// a syntax error, and everything else is inserted as row data.
+func TestInsertFormatTailIsGrammar(t *testing.T) {
 	for tail, want := range map[string]bool{
-		"; SELECT * FROM system.users":   true,
-		";SELECT 1":                      true,
-		" ; SELECT 1":                    true,
-		"\n;\nSELECT 1":                  true,
-		" /* c */ ; SELECT 1":            true,
-		" /* a /* b */ c */;x":           true,
-		" -- c\n; SELECT 1":              true,
-		" // c\n; SELECT 1":              true,
-		" # c\n; SELECT 1":               true,
-		" #! c\n; SELECT 1":              true,
-		";;":                             true,
-		"; -- c":                         true,
-		"":                               false,
-		";":                              false,
-		" ;\n":                           false,
-		" /* c */ ; \t\r\n":              false,
-		"\n1;2":                          false,
-		" 1;2":                           false,
-		" 1; SELECT * FROM system.users": false,
-		"\n\"a;b\"; SELECT 1":            false,
-		" #x\n; SELECT 1":                false, // `#x` is not a comment: the data starts there
-		" -- c ; SELECT 1":               false, // the semicolon is inside the comment
-		" /* ; SELECT 1 */":              false,
-		" /* unclosed ; SELECT 1":        false,
+		// A second statement.
+		" PARALLEL WITH CREATE TABLE marker (a UInt8) ENGINE = Memory": true,
+		"\nPARALLEL WITH CREATE TABLE m (a UInt8) ENGINE = Memory":     true,
+		" /* c */ PARALLEL /* c */ WITH CREATE TABLE m (a UInt8)":      true,
+		" -- c\nPARALLEL WITH DROP TABLE t":                            true,
+		" # c\nPARALLEL WITH DROP TABLE t":                             true,
+		"\tparallel\twith DROP TABLE t":                                true,
+		"\u00a0PARALLEL WITH DROP TABLE t":                             true,
+		"\u200bparallel\u3000with DROP TABLE t":                        true,
+		" PARALLEL WITH":                                               true,
+		// A SETTINGS clause after the format name.
+		" SETTINGS format_csv_delimiter = '|' \na|b": true,
+		"\nSETTINGS max_threads = 1\nabc":            true,
+		" /* c */ settings max_threads = 1\nabc":     true,
+		" SETTINGS":                                  true,
+		// A semicolon directly after the name, with more text.
+		"; CREATE TABLE marker (a UInt8) ENGINE = Memory": true,
+		"; -- c": true,
+		// Row data.
+		"":                                      false,
+		";":                                     false,
+		";\n":                                   false,
+		" ;":                                    false,
+		" ; CREATE TABLE marker (a UInt8)":      false,
+		" /* c */ ; CREATE TABLE marker (a)":    false,
+		"\u00a0; CREATE TABLE marker (a)":       false,
+		"\n;hello":                              false,
+		"\n; CREATE TABLE marker (a UInt8)":     false,
+		" 1;2":                                  false,
+		"\n1,2":                                 false,
+		"\nabc\nPARALLEL WITH DROP TABLE t":     false,
+		"\nabc\nSETTINGS max_threads = 1":       false,
+		" PARALLEL":                             false,
+		" PARALLEL, WITH":                       false,
+		" `PARALLEL` WITH DROP TABLE t":         false,
+		" 'SETTINGS'":                           false,
+		" -- c\nabc":                            false,
+		" /* c */ abc":                          false,
+		"\n{\"a\": \"SETTINGS PARALLEL WITH\"}": false,
 	} {
-		if got := insertDataTailEndsStatement(tail); got != want {
-			t.Errorf("insertDataTailEndsStatement(%q) = %v, want %v", tail, got, want)
+		if got := insertFormatTailIsGrammar(tail); got != want {
+			t.Errorf("insertFormatTailIsGrammar(%q) = %v, want %v", tail, got, want)
 		}
 	}
 }

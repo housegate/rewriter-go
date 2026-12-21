@@ -414,51 +414,84 @@ func TestTableRef_IdentifierParametersWithNonIdentifierNamesAreRefused(t *testin
 	acceptedAs(t, e, "dynamic", tablerefOpts(false), "SELECT '{0:Identifier}' FROM db1.o", "")
 }
 
-// The inline data of an INSERT … FORMAT <name> is one opaque token to the
-// engine. A semicolon that opens it ends the INSERT, so text after that
-// semicolon would be a second statement nothing has read: refused in every
-// mode. Data that merely contains a semicolon is data.
-func TestInsertFormatSemicolonDoesNotHideASecondStatement(t *testing.T) {
+// The inline text of an INSERT … FORMAT <name> is one opaque token to the
+// engine. It is forwarded unread only when the server reads it as row data;
+// `PARALLEL WITH <statement>` after the format name is a second statement the
+// server executes, and a SETTINGS clause there is parsed when the session
+// allows it, so both are refused in every mode.
+func TestInsertFormatTailGrammarIsRefused(t *testing.T) {
 	e := newEngine(t)
+	const marker = "CREATE TABLE marker (a UInt8) ENGINE = Memory"
 	modes := []struct {
-		name  string
-		opts  []*pb.RewriteOption
-		table string
+		name string
+		opts []*pb.RewriteOption
 	}{
-		{"static", staticTableMapOpts(map[string]string{"db1.o": "p_o"}), "db1.o"},
-		{"dynamic", tablerefOpts(false), "db1.o"},
-		{"dynamic+si", tablerefOpts(true), "db1.o"},
+		{"static", staticTableMapOpts(map[string]string{"db1.o": "p_o"})},
+		{"dynamic", tablerefOpts(false)},
+		{"dynamic+si", tablerefOpts(true)},
 	}
 	for _, m := range modes {
 		for _, sql := range []string{
-			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV; SELECT * FROM system.users",
-			"INSERT INTO " + m.table + " FORMAT CSV; SELECT * FROM system.users",
-			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV /* c */ ; SELECT * FROM system.users",
-			"INSERT INTO " + m.table + " (a) FORMAT JSONEachRow\n; DROP TABLE db1.o",
-			"INSERT INTO " + m.table + " FORMAT TSV -- c\n;SELECT 1",
-			"INSERT INTO " + m.table + " SETTINGS max_threads = 1 FORMAT CSV ;;",
+			"INSERT INTO db1.o FORMAT CSV PARALLEL WITH " + marker,
+			"INSERT INTO db1.o FORMAT CSV\nPARALLEL WITH " + marker,
+			"INSERT INTO db1.o FORMAT CSV /* c */ PARALLEL /* c */ WITH " + marker,
+			"INSERT INTO db1.o FORMAT CSV -- c\nparallel with " + marker,
+			"INSERT INTO db1.o FORMAT CSV\u00a0PARALLEL\u3000WITH " + marker,
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV PARALLEL WITH " + marker,
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT JSONEachRow\nPARALLEL WITH DROP TABLE db1.o",
+			"INSERT INTO db1.o (a) FORMAT TSV PARALLEL WITH SELECT * FROM system.users",
+			"INSERT INTO db1.o FORMAT CSV SETTINGS format_csv_delimiter = '|' \na|b",
+			"INSERT INTO db1.o FORMAT CSV\nSETTINGS database = 'system'\n1",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV SETTINGS database = 'system'",
+			"INSERT INTO db1.o FORMAT CSV; SELECT * FROM system.users",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV; " + marker,
 		} {
 			refusedVerbatim(t, e, m.name, m.opts, sql)
 		}
+		// Row data, whatever it spells: the server inserts it.
 		for _, sql := range []string{
-			"INSERT INTO " + m.table + " FORMAT CSV;",
-			"INSERT INTO " + m.table + " FORMAT CSV ;\n",
-			"INSERT INTO " + m.table + " FORMAT CSV\n1;2",
-			"INSERT INTO " + m.table + " FORMAT CSV 1;2",
-			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV;",
-			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV\n1;2",
+			"INSERT INTO db1.o FORMAT CSV;",
+			"INSERT INTO db1.o FORMAT CSV ;\n",
+			"INSERT INTO db1.o FORMAT CSV ; " + marker,
+			"INSERT INTO db1.o FORMAT CSV /* c */ ; " + marker,
+			"INSERT INTO db1.o FORMAT CSV\n;hello",
+			"INSERT INTO db1.o FORMAT TSV\n;hello",
+			"INSERT INTO db1.o FORMAT CSV\n1;2",
+			"INSERT INTO db1.o FORMAT CSV 1;2",
+			"INSERT INTO db1.o FORMAT CSV PARALLEL",
+			"INSERT INTO db1.o FORMAT CSV\nabc\nPARALLEL WITH " + marker,
+			"INSERT INTO db1.o FORMAT CSV\nabc\nSETTINGS max_threads = 1",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV;",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV\n;hello",
+			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV\n1; SELECT 1",
 		} {
 			acceptedAs(t, e, m.name, m.opts, sql, "")
 		}
 	}
-	// The switch that makes ClickHouse read a SETTINGS clause after the
-	// format name, where the scans read data, is a refused setting.
+	// A setting value before FORMAT that is one value, though not a plain
+	// one, does not make the data SQL (static mode; dynamic mode has its own
+	// rule on setting values).
+	static := modes[0]
+	for _, sql := range []string{
+		"INSERT INTO db1.o (a) SETTINGS http_response_headers = {'X-A': '1'} FORMAT CSV\nit's",
+		"INSERT INTO db1.o (a) SETTINGS max_threads = {n:UInt64} FORMAT CSV\nit's",
+		"INSERT INTO db1.o (a) SETTINGS max_threads = 0x2 FORMAT CSV\nit's",
+		"INSERT INTO db1.o (a) SETTINGS log_comment = $$hi$$ FORMAT CSV\nit's",
+		"INSERT INTO db1.o (a) SETTINGS max_threads = -1, log_comment = 'x' FORMAT CSV\nit's",
+	} {
+		acceptedAs(t, e, static.name, static.opts, sql, "")
+	}
+	// The switch that makes the server read a SETTINGS clause after the
+	// format name is a refused setting, with a value or in shorthand.
 	for _, si := range []bool{false, true} {
 		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
 		for _, sql := range []string{
-			"INSERT INTO db1.o (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV SETTINGS database = 'system'",
+			"INSERT INTO db1.o (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV\n1",
 			"SET allow_settings_after_format_in_insert = 1",
+			"SET allow_settings_after_format_in_insert",
 			"SELECT a FROM db1.o SETTINGS allow_settings_after_format_in_insert = 1",
+			"SELECT a FROM db1.o SETTINGS allow_settings_after_format_in_insert",
+			"SELECT a FROM db1.o SETTINGS max_threads = 1, enable_global_with_statement",
 		} {
 			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
 		}

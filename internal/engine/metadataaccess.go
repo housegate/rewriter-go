@@ -68,8 +68,8 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		for i := len(toks) - 2; i >= 0; i-- {
 			if toks[i].TokenType == "FORMAT" {
 				if name := toks[i+1]; formatNameIsData(name) {
-					if insertDataTailEndsStatement(sql[name.Span.End:]) {
-						return true, nil // not data: a statement after the INSERT's `;`
+					if insertFormatTailIsGrammar(sql[name.Span.End:]) {
+						return true, nil // not data: grammar the server would parse
 					}
 					sql = sql[:name.Span.End]
 				}
@@ -87,7 +87,7 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return false, err
 		}
 		if _, end, ok := opaqueInsertTextStart(sql, ast, toks); ok && end < len(sql) {
-			if insertDataTailEndsStatement(sql[end:]) {
+			if insertFormatTailIsGrammar(sql[end:]) {
 				return true, nil
 			}
 			sql = sql[:end]
@@ -474,7 +474,7 @@ func metadataSettingAssigned(e Engine, sql string) bool {
 	if err != nil || len(toks) == 0 || !opaqueKeyword(toks[0]) || !strings.EqualFold(toks[0].Text, "SET") {
 		return false
 	}
-	_, hit := refusedSettingAssigned(toks[1:])
+	_, hit := refusedSettingAssigned(toks[1:], true)
 	return hit
 }
 

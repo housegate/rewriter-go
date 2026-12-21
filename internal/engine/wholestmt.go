@@ -65,8 +65,8 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 					return fmt.Errorf("%w: text after a streamed FORMAT %s: %q",
 						ErrNotParsedInFull, name.Source, excerpt(sql[name.Span.End:]))
 				}
-				if name := toks[i+1]; !formatNameIsValues(name) && insertDataTailEndsStatement(sql[name.Span.End:]) {
-					return fmt.Errorf("%w: text after the semicolon that ends FORMAT %s: %q",
+				if name := toks[i+1]; !formatNameIsValues(name) && insertFormatTailIsGrammar(sql[name.Span.End:]) {
+					return fmt.Errorf("%w: statement grammar after FORMAT %s: %q",
 						ErrNotParsedInFull, name.Source, excerpt(sql[name.Span.End:]))
 				}
 				toks = toks[:i+2]
@@ -81,8 +81,8 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	// keyword on (opaqueInsertTextStart).
 	if kind, kerr := NodeKind(ast); kerr == nil && kind == NodeInsert {
 		if start, end, ok := opaqueInsertTextStart(sql, ast, toks); ok {
-			if insertDataTailEndsStatement(sql[end:]) {
-				return fmt.Errorf("%w: text after the semicolon that ends the FORMAT clause: %q",
+			if insertFormatTailIsGrammar(sql[end:]) {
+				return fmt.Errorf("%w: statement grammar after the FORMAT clause: %q",
 					ErrNotParsedInFull, excerpt(sql[end:]))
 			}
 			var text []rawToken
