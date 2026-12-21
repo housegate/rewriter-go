@@ -67,7 +67,7 @@ func analyzeSnapshot(ctx context.Context, e engine.Engine, profiles map[string]s
 	if !r.Materialize && r.Inputs != nil {
 		return fail(pb.SnapshotQueryCode_INVALID_INPUT, "inputs require materialization")
 	}
-	opts := engine.SnapshotOptions{Database: r.LogicalDatabase, Materialize: r.Materialize}
+	opts := engine.SnapshotOptions{Database: r.LogicalDatabase, Materialize: r.Materialize, Context: ctx}
 	for _, t := range r.Catalog {
 		if t == nil || !snapshotDigest(t.TableId) || !snapshotDigest(t.SchemaHash) {
 			return fail(pb.SnapshotQueryCode_INVALID_INPUT, "catalog identity is invalid")
@@ -85,6 +85,9 @@ func analyzeSnapshot(ctx context.Context, e engine.Engine, profiles map[string]s
 		opts.Random = r.Inputs.RandomUint64Values
 	}
 	plan, err := engine.AnalyzeSnapshot(e, r.Sql, opts)
+	if ctx.Err() != nil {
+		return fail(pb.SnapshotQueryCode_INVALID_INPUT, "execution deadline exceeded")
+	}
 	if err != nil {
 		var typed *engine.SnapshotError
 		if errors.As(err, &typed) {
@@ -93,9 +96,6 @@ func analyzeSnapshot(ctx context.Context, e engine.Engine, profiles map[string]s
 			return out, nil
 		}
 		return fail(pb.SnapshotQueryCode_INVALID_INPUT, "requires one recognized statement")
-	}
-	if ctx.Err() != nil {
-		return fail(pb.SnapshotQueryCode_INVALID_INPUT, "execution deadline exceeded")
 	}
 	if r.Inputs != nil && (r.Inputs.NowUnixNs != nil || len(r.Inputs.RandomFloat64Values) > 0 || len(r.Inputs.UuidValues) > 0) {
 		return fail(pb.SnapshotQueryCode_MATERIALIZATION_FAILED, "materialization is incomplete or unsupported")

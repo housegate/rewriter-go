@@ -816,6 +816,29 @@ func SetCreateSelectBody(ast AST, body AST) (AST, error) {
 	return AST(out), nil
 }
 
+// StatementLevelWith reports an INSERT or CREATE TABLE that carries a WITH
+// clause of its own, ahead of the statement keyword: `WITH … INSERT INTO t
+// SELECT …` (insert.with) or `WITH … CREATE TABLE t … AS SELECT …`
+// (create_table.with_cte). The clause is not part of the embedded body
+// ExtractInsertBody / ExtractCreateSelectBody hand to the SELECT pipeline, so
+// its queries would be forwarded unrewritten and unreported while the body
+// (and an INSERT's VALUES rows) can read their results; the caller refuses
+// the statement. A WITH inside the body (`INSERT INTO t WITH … SELECT …`) is
+// part of the body and is rewritten with it.
+func StatementLevelWith(ast AST) (bool, error) {
+	kind, body, _, err := bodyOf(ast)
+	if err != nil || body == nil {
+		return false, err
+	}
+	switch kind {
+	case NodeInsert:
+		return body["with"] != nil, nil
+	case NodeCreateTable:
+		return body["with_cte"] != nil, nil
+	}
+	return false, nil
+}
+
 // isReadBody reports whether a node is a {"select"|"union"|"intersect"|"except": …} statement.
 func isReadBody(n map[string]any) bool {
 	for _, k := range []string{NodeSelect, NodeUnion, NodeIntersect, NodeExcept} {
@@ -978,10 +1001,33 @@ func alterHasCrossTableRef(body map[string]any) bool {
 func rawActionIsCrossTable(sql string) bool {
 	u := strings.ToUpper(strings.TrimSpace(sql))
 	if strings.HasPrefix(u, "ATTACH ") || strings.HasPrefix(u, "REPLACE ") {
-		return strings.Contains(u, " FROM ")
+		if strings.Contains(u, " FROM ") {
+			return true
+		}
 	}
-	if strings.HasPrefix(u, "MOVE ") {
-		return strings.Contains(u, " TO TABLE ")
+	if strings.HasPrefix(u, "MOVE ") && strings.Contains(u, " TO TABLE ") {
+		return true
+	}
+	// The same forms on lexical tokens, so the match does not depend on the
+	// action text separating its words with exactly one space: a newline, a
+	// tab or a comment between them is the same action.
+	toks := opaqueSQLTokens(sql, len(sql))
+	if len(toks) == 0 {
+		return false
+	}
+	switch toks[0] {
+	case "ATTACH", "REPLACE":
+		for _, tok := range toks[1:] {
+			if tok == "FROM" {
+				return true
+			}
+		}
+	case "MOVE":
+		for i := 1; i+1 < len(toks); i++ {
+			if toks[i] == "TO" && toks[i+1] == "TABLE" {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1028,34 +1074,76 @@ func structuredActionRefsTable(payload map[string]any) bool {
 // the retained reject prefixes never catch one (there is no RENAME USER, no
 // EXCHANGE USER; DETACH is only table/view/dictionary). Verified via probe.
 func classifyWriteCommand(sql string) CommandSub {
-	// The text is the original statement (decodeASTIdentifiers), so collapse
-	// whitespace runs before the keyword-prefix match.
-	u := strings.ToUpper(strings.Join(strings.Fields(sql), " "))
+	// The text is the original statement (decodeASTIdentifiers), so the
+	// keywords are matched on its lexical tokens: a comment or any whitespace
+	// between two of them (`RENAME/*x*/TABLE`, `DETACH /* x */ TABLE`) is not
+	// part of either, exactly as ClickHouse reads the statement.
+	return classifyWriteWords(opaqueSQLTokens(sql, len(sql)))
+}
+
+// CommandClassIsAmbiguous reports a command node whose write class differs
+// between the two lexers that can read it: the statement scanner
+// classifyWriteCommand uses, and the engine tokenizer every later step
+// (RawTableRefs, SpliceRawTables, the opaque scans) reads the same text with.
+// The class decides whether the statement is rewritten, refused or passed
+// on, so a text the two read differently is refused rather than routed by
+// either reading. A text the engine cannot tokenize gives no second reading
+// and is not reported here.
+func CommandClassIsAmbiguous(e Engine, ast AST) (bool, error) {
+	kind, body, _, err := bodyOf(ast)
+	if err != nil || kind != NodeCommand || body == nil {
+		return false, err
+	}
+	raw, _ := body["this"].(string)
+	toks, err := tokenizeRaw(e, raw)
+	if err != nil {
+		return false, nil
+	}
+	words := make([]string, 0, len(toks))
+	for _, tok := range toks {
+		if isStringLiteralToken(tok) || tok.TokenType == "QUOTED_IDENTIFIER" {
+			words = append(words, "<QUOTED>")
+		} else {
+			words = append(words, strings.ToUpper(tok.Text))
+		}
+	}
+	return classifyWriteWords(words) != classifyWriteCommand(raw), nil
+}
+
+// classifyWriteWords is classifyWriteCommand over a statement's upper-cased
+// lexical tokens.
+func classifyWriteWords(toks []string) CommandSub {
+	word := func(i int, prefix string) bool {
+		return i < len(toks) && strings.HasPrefix(toks[i], prefix)
+	}
+	first := ""
+	if len(toks) > 0 {
+		first = toks[0]
+	}
 	switch {
 	// Accepted table forms FIRST — the reject prefixes below (RENAME / EXCHANGE)
 	// would otherwise swallow them.
-	case strings.HasPrefix(u, "RENAME TABLE"):
+	case first == "RENAME" && word(1, "TABLE"):
 		return CmdRename
-	case strings.HasPrefix(u, "RENAME "): // RENAME DATABASE / RENAME DICTIONARY → reject (writes.cc:564-572)
+	case first == "RENAME" && len(toks) > 1: // RENAME DATABASE / RENAME DICTIONARY → reject (writes.cc:564-572)
 		return CmdBareReject
-	case strings.HasPrefix(u, "EXCHANGE TABLE"): // EXCHANGE TABLES
+	case first == "EXCHANGE" && word(1, "TABLE"): // EXCHANGE TABLES
 		return CmdExchange
-	case strings.HasPrefix(u, "EXCHANGE "): // EXCHANGE DICTIONARIES → reject
+	case first == "EXCHANGE" && len(toks) > 1: // EXCHANGE DICTIONARIES → reject
 		return CmdBareReject
-	case strings.HasPrefix(u, "ALTER TABLE") && containsWord(u, "UPDATE"):
+	case first == "ALTER" && word(1, "TABLE") && hasWord(toks, "UPDATE"):
 		return CmdAlterUpdate
-	case attachDetachDDL(u, "DETACH"): // DETACH TABLE/VIEW/DB/DICTIONARY
+	case attachDetachDDL(toks, "DETACH"): // DETACH TABLE/VIEW/DB/DICTIONARY
 		return CmdBareReject
-	case attachDetachDDL(u, "ATTACH"): // ATTACH GRANT deliberately falls through
+	case attachDetachDDL(toks, "ATTACH"): // ATTACH GRANT deliberately falls through
 		return CmdBareReject
-	case strings.HasPrefix(u, "DROP DICTIONARY"): // ONLY DICTIONARY → reject (writes.cc:387-389).
+	case first == "DROP" && word(1, "DICTIONARY"): // ONLY DICTIONARY → reject (writes.cc:387-389).
 		// DROP TABLE/VIEW/DATABASE are STRUCTURED nodes (never here); DROP
 		// USER/ROLE/QUOTA/ROW POLICY/SETTINGS PROFILE/NAMED COLLECTION are
 		// access-entity DDL C++ passes through → fall to CmdNone default below.
 		return CmdBareReject
-	case strings.HasPrefix(u, "OPTIMIZE"), strings.HasPrefix(u, "UNDROP"),
-		strings.HasPrefix(u, "MOVE"), strings.HasPrefix(u, "BACKUP"),
-		strings.HasPrefix(u, "RESTORE"), strings.HasPrefix(u, "KILL"):
+	case word(0, "OPTIMIZE"), word(0, "UNDROP"), word(0, "MOVE"), word(0, "BACKUP"),
+		word(0, "RESTORE"), word(0, "KILL"):
 		return CmdBareReject
 	default:
 		// USE / SHOW / SHOW CREATE / GRANT / REVOKE / EXISTS + ALL access-entity
@@ -1065,27 +1153,29 @@ func classifyWriteCommand(sql string) CommandSub {
 	}
 }
 
-func attachDetachDDL(upperSQL, verb string) bool {
-	if !strings.HasPrefix(upperSQL, verb+" ") {
+// attachDetachDDL reports, over a statement's lexical tokens, verb followed
+// by TABLE / TEMPORARY TABLE / VIEW / MATERIALIZED VIEW / DATABASE /
+// DICTIONARY.
+func attachDetachDDL(toks []string, verb string) bool {
+	if len(toks) < 2 || toks[0] != verb {
 		return false
 	}
-	rest := strings.TrimSpace(strings.TrimPrefix(upperSQL, verb))
-	for _, prefix := range []string{
-		"TABLE ", "TEMPORARY TABLE ", "VIEW ", "MATERIALIZED VIEW ",
-		"DATABASE ", "DICTIONARY ",
-	} {
-		if strings.HasPrefix(rest, prefix) {
-			return true
-		}
+	switch toks[1] {
+	case "TABLE", "VIEW", "DATABASE", "DICTIONARY":
+		return true
+	case "TEMPORARY":
+		return len(toks) > 2 && toks[2] == "TABLE"
+	case "MATERIALIZED":
+		return len(toks) > 2 && toks[2] == "VIEW"
 	}
 	return false
 }
 
-// containsWord reports whether upper-cased haystack contains word as a
-// whitespace-delimited token (avoids matching UPDATE inside an identifier).
-func containsWord(haystack, word string) bool {
-	for _, f := range strings.Fields(haystack) {
-		if f == word {
+// hasWord reports whether a statement's lexical tokens hold word as an
+// unquoted word (never UPDATE inside an identifier, a string or a comment).
+func hasWord(toks []string, word string) bool {
+	for _, tok := range toks {
+		if tok == word {
 			return true
 		}
 	}
@@ -1426,7 +1516,9 @@ func unquotedWord(tok rawToken, word string) bool {
 // alterActionStart reports a token that can follow an ALTER TABLE target: ON
 // (CLUSTER) or the keyword starting an action.
 func alterActionStart(tok rawToken) bool {
-	if tok.TokenType == "QUOTED_IDENTIFIER" {
+	// Only an unquoted word is a keyword: a string or a quoted name that
+	// spells one ('on', `update`) is data.
+	if !opaqueKeyword(tok) {
 		return false
 	}
 	switch strings.ToUpper(tok.Text) {

@@ -284,3 +284,77 @@ func TestOpaqueInsertTextComments(t *testing.T) {
 		}
 	}
 }
+
+// What follows a data format's name, as measured on ClickHouse 25.8.32.4 and
+// 26.8.37.168 over the native protocol and HTTP: `PARALLEL WITH <statement>`
+// (found by the server's lexer past whitespace, Unicode whitespace and
+// comments) runs the second statement, a SETTINGS clause is parsed when the
+// session allows settings after the format, a `;` directly after the name is
+// a syntax error, and everything else is inserted as row data.
+func TestInsertFormatTailIsGrammar(t *testing.T) {
+	for tail, want := range map[string]bool{
+		// A second statement.
+		" PARALLEL WITH CREATE TABLE marker (a UInt8) ENGINE = Memory": true,
+		"\nPARALLEL WITH CREATE TABLE m (a UInt8) ENGINE = Memory":     true,
+		" /* c */ PARALLEL /* c */ WITH CREATE TABLE m (a UInt8)":      true,
+		" -- c\nPARALLEL WITH DROP TABLE t":                            true,
+		" # c\nPARALLEL WITH DROP TABLE t":                             true,
+		"\tparallel\twith DROP TABLE t":                                true,
+		"\u00a0PARALLEL WITH DROP TABLE t":                             true,
+		"\u200bparallel\u3000with DROP TABLE t":                        true,
+		" PARALLEL WITH":                                               true,
+		" --c\nPARALLEL WITH DROP TABLE t":                             true,
+		" // c\nPARALLEL WITH DROP TABLE t":                            true,
+		" //c\nPARALLEL WITH DROP TABLE t":                             true,
+		"\n#!c\nPARALLEL WITH DROP TABLE t":                            true,
+		"\n/**/PARALLEL WITH DROP TABLE t":                             true,
+		"\n/* /* */ */PARALLEL WITH DROP TABLE t":                      true,
+		"\n-- a\n# b\n/* c */ PARALLEL WITH DROP TABLE t":              true,
+		"\nPARALLEL -- c\n# c\nWITH DROP TABLE t":                      true,
+		// Not a comment to the server: the row data starts there.
+		"\n#SKU\nSETTINGS item":              false,
+		"\n#SKU\nPARALLEL WITH more":         false,
+		"\n#SKU\nPARALLEL WITH DROP TABLE t": false,
+		"\n#\nPARALLEL WITH DROP TABLE t":    false,
+		"\n#\tc\nPARALLEL WITH DROP TABLE t": false,
+		"\n/* c PARALLEL WITH DROP TABLE t":  false,
+		"\n-- c\rPARALLEL WITH DROP TABLE t": false,
+		"\nPARALLEL #c\nWITH DROP TABLE t":   false,
+		"\nPARALLEL /* c WITH DROP TABLE t":  false,
+		"\nPARALLELS WITH x":                 false,
+		"\nSETTINGS_item":                    false,
+		// A SETTINGS clause after the format name.
+		" SETTINGS format_csv_delimiter = '|' \na|b": true,
+		"\nSETTINGS max_threads = 1\nabc":            true,
+		" /* c */ settings max_threads = 1\nabc":     true,
+		" SETTINGS":                                  true,
+		// A semicolon directly after the name, with more text.
+		"; CREATE TABLE marker (a UInt8) ENGINE = Memory": true,
+		"; -- c": true,
+		// Row data.
+		"":                                      false,
+		";":                                     false,
+		";\n":                                   false,
+		" ;":                                    false,
+		" ; CREATE TABLE marker (a UInt8)":      false,
+		" /* c */ ; CREATE TABLE marker (a)":    false,
+		"\u00a0; CREATE TABLE marker (a)":       false,
+		"\n;hello":                              false,
+		"\n; CREATE TABLE marker (a UInt8)":     false,
+		" 1;2":                                  false,
+		"\n1,2":                                 false,
+		"\nabc\nPARALLEL WITH DROP TABLE t":     false,
+		"\nabc\nSETTINGS max_threads = 1":       false,
+		" PARALLEL":                             false,
+		" PARALLEL, WITH":                       false,
+		" `PARALLEL` WITH DROP TABLE t":         false,
+		" 'SETTINGS'":                           false,
+		" -- c\nabc":                            false,
+		" /* c */ abc":                          false,
+		"\n{\"a\": \"SETTINGS PARALLEL WITH\"}": false,
+	} {
+		if got := insertFormatTailIsGrammar(tail); got != want {
+			t.Errorf("insertFormatTailIsGrammar(%q) = %v, want %v", tail, got, want)
+		}
+	}
+}

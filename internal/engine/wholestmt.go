@@ -46,6 +46,12 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	if err != nil {
 		return err
 	}
+	// Polyglot skips semicolons ahead of the statement, while every scanner
+	// that reads the statement's first tokens (the write classifier, the SHOW
+	// / USE / SYSTEM head checks) would read the semicolon as its head.
+	if len(toks) > 0 && toks[0].TokenType == "SEMICOLON" {
+		return fmt.Errorf("%w: a semicolon precedes the statement", ErrNotParsedInFull)
+	}
 	if insertHasFormatClause(ast) {
 		for i := len(toks) - 1; i >= 0; i-- {
 			if toks[i].TokenType == "FORMAT" && i+1 < len(toks) {
@@ -54,9 +60,13 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 				// follows the format name as Values data, so only
 				// whitespace may follow it: a comment there is not a
 				// comment to ClickHouse, and rewriter-grpc refuses it too.
-				if name := toks[i+1]; name.TokenType == "VALUES" &&
+				if name := toks[i+1]; formatNameIsValues(name) &&
 					!isClickHouseInsertWhitespace(sql[name.Span.End:]) {
 					return fmt.Errorf("%w: text after a streamed FORMAT %s: %q",
+						ErrNotParsedInFull, name.Source, excerpt(sql[name.Span.End:]))
+				}
+				if name := toks[i+1]; !formatNameIsValues(name) && insertFormatTailIsGrammar(sql[name.Span.End:]) {
+					return fmt.Errorf("%w: statement grammar after FORMAT %s: %q",
 						ErrNotParsedInFull, name.Source, excerpt(sql[name.Span.End:]))
 				}
 				toks = toks[:i+2]
@@ -71,6 +81,10 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	// keyword on (opaqueInsertTextStart).
 	if kind, kerr := NodeKind(ast); kerr == nil && kind == NodeInsert {
 		if start, end, ok := opaqueInsertTextStart(sql, ast, toks); ok {
+			if insertFormatTailIsGrammar(sql[end:]) {
+				return fmt.Errorf("%w: statement grammar after the FORMAT clause: %q",
+					ErrNotParsedInFull, excerpt(sql[end:]))
+			}
 			var text []rawToken
 			for _, tok := range toks {
 				if tok.Span.End <= end {

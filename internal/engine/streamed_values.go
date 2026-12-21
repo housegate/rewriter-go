@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // streamedValuesStandIn is the format name parsed in place of a streamed
@@ -157,7 +158,7 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(this)), "SETTINGS") {
 		return 0, 0, false
 	}
-	depth, columns, start := 0, false, -1
+	depth, columns, settings := 0, false, -1
 	for i, tok := range toks {
 		switch {
 		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
@@ -166,20 +167,139 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 			depth--
 			columns = columns || depth == 0
 		case depth != 0 || !columns:
-		case start < 0:
-			if tok.TokenType == "SETTINGS" {
-				start = tok.Span.Start
-			}
-		case tok.TokenType == "FORMAT" && i+1 < len(toks) && toks[i+1].TokenType != "VALUES":
-			// The data after any other format name is not SQL; the
-			// tokenizer does not split it.
-			return start, toks[i+1].Span.End, true
+		case settings < 0 && tok.TokenType == "SETTINGS":
+			settings = i
+		}
+		if settings >= 0 {
+			break
 		}
 	}
-	if start < 0 {
+	if settings < 0 {
 		return 0, 0, false
 	}
+	start = toks[settings].Span.Start
+	// The data after a format name other than Values is not SQL; the
+	// tokenizer does not split it. That is so only when the FORMAT keyword
+	// is the insert's data clause itself, the token that ends the SETTINGS
+	// list: a FORMAT token further on belongs to a query (`… SELECT 1 AS
+	// format FROM t`, `… SELECT format('{}', x)`), whose text is SQL to its
+	// end.
+	// Each setting must also be one value, so that nothing between the
+	// SETTINGS keyword and FORMAT can be a query of its own.
+	assignments, next, ok := parseSettingAssignments(toks, settings+1)
+	for _, a := range assignments {
+		ok = ok && a.OneValue
+	}
+	if ok && next+1 < len(toks) && toks[next].TokenType == "FORMAT" && formatNameIsData(toks[next+1]) {
+		return start, toks[next+1].Span.End, true
+	}
 	return start, len(sql), true
+}
+
+// formatNameIsData reports a format name after which an INSERT's inline text
+// is data and not SQL: a name (never a bracket, a literal or an operator)
+// other than Values.
+func formatNameIsData(name rawToken) bool {
+	return rawTableNameTok(name) && !formatNameIsValues(name)
+}
+
+// insertFormatTailIsGrammar classifies what follows the name of a data
+// format (any format but Values) in an INSERT, as ClickHouse 25.8 and 26.8
+// were measured to read it. The tokenizer keeps all of it as one data token,
+// so this is the only look the rewriter takes at it:
+//
+//   - nothing, or anything else, is row data: the server skips blanks and one
+//     newline after the name by raw bytes and inserts the rest, so
+//     `FORMAT CSV ; x`, `FORMAT CSV<LF>;hello`, `FORMAT CSV -- c<LF>abc` and a
+//     non-breaking space before the data are all data, never a statement;
+//   - a `;` directly after the name is a syntax error on the server; it is
+//     accepted here only as a lone terminator;
+//   - `PARALLEL WITH <statement>` and a `SETTINGS` clause are grammar, and
+//     here the server's lexer decides, not raw bytes: it finds the keywords
+//     past any whitespace it skips (the Unicode set included) and past
+//     comments. The second statement of a PARALLEL WITH is executed, and
+//     SETTINGS is parsed whenever the session's
+//     allow_settings_after_format_in_insert is on, which the rewriter cannot
+//     know.
+//
+// It reports the last two cases, which the caller refuses: text the server
+// would parse and the rewriter did not judge. What the server's lexer skips
+// before and between the keywords was measured too, and is narrower than a
+// general SQL comment rule: `--` and `//` to the end of the line, `#` only
+// when a space or `!` follows it, and a `/* … */` block (nested) only when it
+// is closed. `#SKU`, a lone `#` and an unclosed `/*` are the first bytes of
+// row data, and so is everything after them.
+func insertFormatTailIsGrammar(tail string) bool {
+	if strings.HasPrefix(tail, ";") {
+		return !isClickHouseInsertWhitespace(tail[1:])
+	}
+	// skip returns the offset of the first byte at or after i that is neither
+	// whitespace nor a comment the server's lexer skips.
+	skip := func(i int) int {
+		for i < len(tail) {
+			rest := tail[i:]
+			r, size := utf8.DecodeRuneInString(rest)
+			switch {
+			case isOpaqueSQLSpace(rest[0]):
+				i++
+			case r >= utf8.RuneSelf && isClickHouseUnicodeSpace(r):
+				i += size
+			case strings.HasPrefix(rest, "--"), strings.HasPrefix(rest, "//"),
+				strings.HasPrefix(rest, "# "), strings.HasPrefix(rest, "#!"):
+				end := strings.IndexByte(rest, '\n')
+				if end < 0 {
+					return len(tail)
+				}
+				i += end + 1
+			case strings.HasPrefix(rest, "/*"):
+				depth, j := 1, 2
+				for j < len(rest) && depth > 0 {
+					switch {
+					case strings.HasPrefix(rest[j:], "/*"):
+						depth++
+						j += 2
+					case strings.HasPrefix(rest[j:], "*/"):
+						depth--
+						j += 2
+					default:
+						j++
+					}
+				}
+				if depth > 0 {
+					return i // an unclosed block is data
+				}
+				i += j
+			default:
+				return i
+			}
+		}
+		return i
+	}
+	// word returns the bare word at i, upper-cased, and the offset after it.
+	word := func(i int) (string, int) {
+		j := i
+		for j < len(tail) && isOpaqueSQLWordPart(tail[j]) {
+			j++
+		}
+		return strings.ToUpper(tail[i:j]), j
+	}
+	first, next := word(skip(0))
+	if first == "SETTINGS" {
+		return true
+	}
+	if first != "PARALLEL" {
+		return false
+	}
+	second, _ := word(skip(next))
+	return second == "WITH"
+}
+
+// formatNameIsValues reports a format name that is Values in any spelling.
+// ClickHouse reads the name as an identifier and looks the format up
+// case-insensitively, so `Values`, a quoted "Values" and vaLues all name the
+// format whose rows are expressions it evaluates.
+func formatNameIsValues(name rawToken) bool {
+	return name.TokenType == "VALUES" || !isStringLiteralToken(name) && strings.EqualFold(name.Text, "Values")
 }
 
 // valuesDataStart returns the byte offset in sql from which ClickHouse reads

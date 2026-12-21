@@ -98,8 +98,11 @@ var sqlBearingSettings = map[string]bool{
 	"analyzer_compatibility_multiple_joins_qualify_column_names": true,
 	"analyzer_inline_views":                                      true,
 	"enable_streaming_queries":                                   true,
-	"ai_function_text_default_credentials":                       true,
-	"ai_function_embedding_default_credentials":                  true,
+	// Makes ClickHouse parse a statement-level SETTINGS clause after an
+	// INSERT's `FORMAT <name>`, where every scan here reads inline data.
+	"allow_settings_after_format_in_insert":     true,
+	"ai_function_text_default_credentials":      true,
+	"ai_function_embedding_default_credentials": true,
 }
 
 // analyzerSettings switch the query analyzer; the second is an alias of the
@@ -169,6 +172,9 @@ func SQLBearingSetting(name string) bool {
 type SettingAssignment struct {
 	Name       string
 	PlainValue bool
+	// OneValue reports a value that is syntactically one setting value
+	// (oneSettingValueTokens), whatever the policy on it.
+	OneValue bool
 	// TrueLiteral reports a value whose source spelling is one ClickHouse
 	// reads as true (TrueLiteralSpelling); it decides the analyzer switch.
 	TrueLiteral bool
@@ -231,7 +237,7 @@ func parseSettingAssignments(toks []rawToken, i int) ([]SettingAssignment, int, 
 		if len(value) == 0 {
 			return out, j, false
 		}
-		out = append(out, SettingAssignment{Name: name, PlainValue: plainSettingValueTokens(value),
+		out = append(out, SettingAssignment{Name: name, PlainValue: plainSettingValueTokens(value), OneValue: oneSettingValueTokens(value),
 			TrueLiteral: trueLiteralTokens(value), EscapedName: !settingNameVerbatim(toks[i])})
 		if j < len(toks) && settingsListEnd(toks[j]) {
 			return out, j, true // an INSERT's query follows its SETTINGS list
@@ -276,12 +282,19 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 	if err != nil {
 		return "", false
 	}
-	seen := false
 	for i, tok := range toks {
-		if !seen {
-			seen = opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS")
-			continue
+		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") {
+			return refusedSettingAssigned(toks[i+1:])
 		}
+	}
+	return "", false
+}
+
+// refusedSettingAssigned reports the first refused setting assigned (`name =`)
+// among toks: a SQL-bearing name whatever its value, or an analyzer switch
+// whose value is not a true literal.
+func refusedSettingAssigned(toks []rawToken) (name string, hit bool) {
+	for i, tok := range toks {
 		// An assignment: the denylisted name must be followed by "=", so a
 		// column alias named settings / dialect is not a setting.
 		if tok.TokenType != "STRING" && SQLBearingSetting(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "EQ" {
@@ -366,6 +379,56 @@ func plainSettingValueTokens(value []rawToken) bool {
 		return false
 	}
 	return mutationProbeKeywordToken(tok)
+}
+
+// oneSettingValueTokens reports tokens that are one setting value and nothing
+// else: a plain value, a hex or otherwise spelled number, a string literal in
+// any spelling (a heredoc included), or a single bracket group — a map
+// `{'k': 'v'}`, a typed parameter `{n:UInt64}`, an array `[…]`, a call
+// `name(…)` — that closes at the last token and holds no query keyword. It
+// says nothing about whether the value is allowed; it only tells one value
+// from a value followed by more grammar (`1 (SELECT …)`).
+func oneSettingValueTokens(value []rawToken) bool {
+	if plainSettingValueTokens(value) {
+		return true
+	}
+	if len(value) == 0 {
+		return false
+	}
+	if len(value) == 2 && (value[0].TokenType == "DASH" || value[0].TokenType == "PLUS") {
+		value = value[1:]
+	}
+	if len(value) == 1 {
+		return isStringLiteralToken(value[0]) || strings.HasSuffix(value[0].TokenType, "NUMBER")
+	}
+	group := value
+	if isNameTok(value[0].TokenType) && value[1].TokenType == "L_PAREN" {
+		group = value[1:]
+	}
+	if !isBracketToken(group[0].TokenType) || isClosingBracket(group[0].TokenType) {
+		return false
+	}
+	depth := 0
+	for i, tok := range group {
+		switch {
+		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
+			depth++
+		case isClosingBracket(tok.TokenType):
+			depth--
+			if depth == 0 && i != len(group)-1 {
+				return false
+			}
+		case opaqueKeyword(tok):
+			switch strings.ToUpper(tok.Text) {
+			case "SELECT", "WITH", "FROM", "TABLE", "EXPLAIN":
+				return false
+			}
+		}
+		if depth < 0 {
+			return false
+		}
+	}
+	return depth == 0
 }
 
 // RawSettingsClauses returns the assignments of every SETTINGS clause in an

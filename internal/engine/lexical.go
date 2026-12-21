@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -1495,15 +1494,20 @@ func opaqueLiveViewSecurityAtomEnd(toks []string, i int) int {
 // and every quoted form becomes one opaque token. It intentionally does not
 // call Engine.Tokenize; that is the failure boundary this prefilter protects.
 func opaqueSQLPrefixTokens(sql string) []string {
-	const maxTokens = 512
+	return opaqueSQLTokens(sql, 512)
+}
+
+// opaqueSQLTokens is opaqueSQLPrefixTokens with a caller-chosen token bound.
+func opaqueSQLTokens(sql string, maxTokens int) []string {
 	toks := make([]string, 0, 24)
+	var dollars dollarTags
 	for i := 0; i < len(sql) && len(toks) < maxTokens; {
 		switch {
 		case isOpaqueSQLSpace(sql[i]):
 			i++
 		case sql[i] >= utf8.RuneSelf:
 			r, size := utf8.DecodeRuneInString(sql[i:])
-			if r == '\uFEFF' || unicode.IsSpace(r) {
+			if isClickHouseUnicodeSpace(r) {
 				i += size
 				continue
 			}
@@ -1514,14 +1518,17 @@ func opaqueSQLPrefixTokens(sql string) []string {
 			}
 			toks = append(toks, "<NONASCII>")
 			i += size
-		case i+1 < len(sql) && sql[i] == '-' && sql[i+1] == '-':
+		case i+1 < len(sql) && (sql[i] == '-' && sql[i+1] == '-' || sql[i] == '/' && sql[i+1] == '/'):
+			// `--` and `//` both start a comment that runs to the end of the
+			// line, which is the next line feed only: a carriage return is
+			// part of the comment.
 			i += 2
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
+			for i < len(sql) && sql[i] != '\n' {
 				i++
 			}
 		case sql[i] == '#':
 			i++
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
+			for i < len(sql) && sql[i] != '\n' {
 				i++
 			}
 		case i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*':
@@ -1559,15 +1566,14 @@ func opaqueSQLPrefixTokens(sql string) []string {
 				break
 			}
 			toks = append(toks, "<QUOTED>")
-		case sql[i] == '$':
-			if end, ok := opaqueDollarStringEnd(sql, i); ok {
-				i = end
-				toks = append(toks, "<QUOTED>")
-				continue
-			}
-			toks = append(toks, "$")
-			i++
-		case isOpaqueSQLWordStart(sql[i]):
+		case sql[i] == '$' && dollars.end(sql, i) > i:
+			i = dollars.end(sql, i)
+			toks = append(toks, "<QUOTED>")
+		case isOpaqueSQLWordPart(sql[i]):
+			// A word: letters, digits, `_` and `$`, as ClickHouse's lexer
+			// reads a bare word. One that starts with a digit (`1x`) or a
+			// `$` that opens no heredoc (`$a$` without a closing tag, `c$$`)
+			// is a single token too, never a keyword after its first byte.
 			start := i
 			i++
 			for i < len(sql) && isOpaqueSQLWordPart(sql[i]) {
@@ -1584,58 +1590,96 @@ func opaqueSQLPrefixTokens(sql string) []string {
 
 // opaqueUnicodeQuoteEnd consumes ClickHouse's paired Unicode quote forms:
 // curly single quotes for strings and curly double quotes for identifiers.
-// As with the ASCII scanner above, backslash escapes and doubled closing
-// delimiters remain inside the one opaque token; an unterminated quote consumes
-// the rest of the prefix conservatively.
+// ClickHouse takes their body verbatim up to the first closing quote: a
+// backslash is an ordinary character there and a closing quote cannot be
+// doubled (decodeQuotedIdentifier), so `“x\”` ends at its closing quote. An
+// unterminated quote consumes the rest of the prefix conservatively.
 func opaqueUnicodeQuoteEnd(sql string, start int) (int, bool) {
 	opener, openerSize := utf8.DecodeRuneInString(sql[start:])
-	var closer rune
+	var closer string
 	switch opener {
 	case '\u2018':
-		closer = '\u2019'
+		closer = "\u2019"
 	case '\u201c':
-		closer = '\u201d'
+		closer = "\u201d"
 	default:
 		return start, false
 	}
-	for i := start + openerSize; i < len(sql); {
-		if sql[i] == '\\' && i+1 < len(sql) {
-			_, escapedSize := utf8.DecodeRuneInString(sql[i+1:])
-			i += 1 + escapedSize
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(sql[i:])
-		if r != closer {
-			i += size
-			continue
-		}
-		if next := i + size; next < len(sql) {
-			nextRune, nextSize := utf8.DecodeRuneInString(sql[next:])
-			if nextRune == closer {
-				i = next + nextSize
-				continue
-			}
-		}
-		return i + size, true
+	body := start + openerSize
+	if end := strings.Index(sql[body:], closer); end >= 0 {
+		return body + end + len(closer), true
 	}
 	return len(sql), true
 }
 
-func opaqueDollarStringEnd(sql string, start int) (int, bool) {
-	i := start + 1
-	for i < len(sql) && (isOpaqueSQLWordPart(sql[i])) {
-		i++
+// dollarTags finds heredoc strings in one statement: `$tag$ … $tag$`, the tag
+// made of letters, digits and `_` (possibly empty). Without a closing tag
+// ClickHouse reads no string there, only a word holding `$`. Every `$tag$`
+// spelling of the statement is indexed once, on the first lookup, so the
+// lookups together cost one pass over the statement however many unclosed
+// tags it holds; steps counts the bytes that pass visits.
+type dollarTags struct {
+	built bool
+	at    map[string][]int // every start offset of each `$tag$` spelling, ascending
+	steps int
+}
+
+func (d *dollarTags) build(sql string) {
+	d.built = true
+	d.at = map[string][]int{}
+	for i := 0; i < len(sql); i++ {
+		d.steps++
+		if sql[i] != '$' {
+			continue
+		}
+		j := i + 1
+		for j < len(sql) && sql[j] != '$' && isOpaqueSQLWordPart(sql[j]) {
+			j++
+			d.steps++
+		}
+		if j < len(sql) && sql[j] == '$' {
+			d.at[sql[i:j+1]] = append(d.at[sql[i:j+1]], i)
+		}
+		// The next `$` to index is the one that ended this scan: it both
+		// closes this spelling and may open the next (`$a$b$`).
+		i = j - 1
 	}
-	if i >= len(sql) || sql[i] != '$' {
-		return start, false
+}
+
+// end returns the offset just past the heredoc that starts at sql[start], or
+// start when no heredoc starts there.
+func (d *dollarTags) end(sql string, start int) int {
+	if !d.built {
+		d.build(sql)
 	}
-	delim := sql[start : i+1]
-	rest := sql[i+1:]
-	closeAt := strings.Index(rest, delim)
-	if closeAt < 0 {
-		return len(sql), true
+	j := start + 1
+	for j < len(sql) && sql[j] != '$' && isOpaqueSQLWordPart(sql[j]) {
+		j++
 	}
-	return i + 1 + closeAt + len(delim), true
+	if j >= len(sql) || sql[j] != '$' {
+		return start
+	}
+	tag := sql[start : j+1]
+	offsets := d.at[tag]
+	// The closing tag is the first spelling that starts after the opening one.
+	k := sort.SearchInts(offsets, start+len(tag))
+	if k == len(offsets) {
+		return start
+	}
+	return offsets[k] + len(tag)
+}
+
+// isClickHouseUnicodeSpace reports the non-ASCII code points ClickHouse's
+// lexer skips as whitespace between tokens (its skipWhitespacesUTF8): U+0085,
+// U+00A0, U+180E, U+2000 to U+200D (the zero-width space and joiners
+// included), U+2028, U+2029, U+202F, U+205F, U+2060, U+3000 and U+FEFF. Any
+// other non-ASCII byte outside a quote is an error token to ClickHouse.
+func isClickHouseUnicodeSpace(r rune) bool {
+	switch r {
+	case '\u0085', '\u00a0', '\u180e', '\u2028', '\u2029', '\u202f', '\u205f', '\u2060', '\u3000', '\ufeff':
+		return true
+	}
+	return r >= '\u2000' && r <= '\u200d'
 }
 
 func isOpaqueSQLSpace(b byte) bool {
@@ -1652,7 +1696,7 @@ func isOpaqueSQLWordStart(b byte) bool {
 }
 
 func isOpaqueSQLWordPart(b byte) bool {
-	return isOpaqueSQLWordStart(b) || b >= '0' && b <= '9'
+	return isOpaqueSQLWordStart(b) || b >= '0' && b <= '9' || b == '$'
 }
 
 func malformedSecurityRegionHasLiveView(toks []rawToken, start int) bool {
@@ -2976,16 +3020,31 @@ func systemClusterEnd(toks []rawToken, i int) (int, bool) {
 	return i + 3, true
 }
 
+// identifierParameterEnd reports an Identifier query parameter starting at
+// toks[i] and the index just past it: `{`, a name, `:`, the type word
+// Identifier, `}`. ClickHouse's substitution name is not only an identifier:
+// an unsigned number (`{0:Identifier}`), a name with a leading digit and one
+// holding `$` (`{a$b:Identifier}`) are accepted too, and the tokenizer may
+// split such a name, so the name is any short run of tokens that holds no
+// string literal, brace or colon.
 func identifierParameterEnd(toks []rawToken, i int) (int, bool) {
-	if i < 0 || i+4 >= len(toks) {
+	if i < 0 || i >= len(toks) || toks[i].TokenType != "L_BRACE" {
 		return i, false
 	}
-	if toks[i].TokenType != "L_BRACE" || !isIdentifierCandidate(toks[i+1]) ||
-		toks[i+2].TokenType != "COLON" || toks[i+3].Text != "Identifier" ||
-		toks[i+4].TokenType != "R_BRACE" {
+	const maxNameTokens = 8
+	j := i + 1
+	for j < len(toks) && j-i <= maxNameTokens {
+		tt := toks[j].TokenType
+		if tt == "COLON" || tt == "L_BRACE" || tt == "R_BRACE" || isStringLiteralToken(toks[j]) {
+			break
+		}
+		j++
+	}
+	if j == i+1 || j+2 >= len(toks) || toks[j].TokenType != "COLON" ||
+		toks[j+1].Text != "Identifier" || toks[j+2].TokenType != "R_BRACE" {
 		return i, false
 	}
-	return i + 5, true
+	return j + 3, true
 }
 
 func keywordAt(toks []rawToken, i int, word string) bool {

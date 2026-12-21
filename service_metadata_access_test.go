@@ -191,7 +191,9 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"SELECT * FROM remote('evil:9000', default.t)",
 		"SELECT * FROM merge('sentio_proc_1', '^event_')",
 		"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'p')",
-		"SELECT * FROM jdbc('datasource', 'orders')",
+		"SELECT * FROM jdbc('datasource', 'shop', 'orders')",
+		"SELECT * FROM odbc('DSN=x', 'shop', 'orders')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p', 'a Int64')",
 		"SELECT dictGet('sentio_proc_1.d', 'a', 1)",
 		"SELECT dictGet('d', 'a', 1)",
 		"SELECT hasColumnInTable('sentio_proc_1', 't', 'c')",
@@ -200,6 +202,60 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"SELECT 'system.tables', 'version()' FROM Transfer",
 		"SELECT * FROM system_backup.t",
 		"SELECT toDecimal256(value, 18) FROM Transfer WHERE `from` IN ('a', 'b')",
+		// A string or an upper-case name that only spells the virtual column,
+		// and braces that are not an Identifier parameter.
+		"SELECT '_database', `_DATABASE`, '{f:Identifier}' FROM Transfer",
+		"SELECT {n:UInt8}, map('a', 1) FROM Transfer",
+		// Statements whose text no structured walk reads, without a reader call.
+		"EXPLAIN SELECT * FROM Transfer",
+		"DESCRIBE TABLE Transfer",
+		"ALTER TABLE Transfer UPDATE x = 1 WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE x IN (1, 2)",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM Transfer",
+		// External connectors and engines in the exact form that names a
+		// plain database and table.
+		"SELECT * FROM postgresql('db:5432', 'shop', 'orders', 'u', 'p')",
+		"SELECT * FROM postgresql('db:5432', 'shop', 'orders', 'u', 'p', 'public')",
+		"SELECT * FROM mysql('db:3306', 'shop', 'my_orders', 'u', 'p')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MySQL('db:3306', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = PostgreSQL('db:5432', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = JDBC('datasource', 'shop', 'orders')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MongoDB('db:27017', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('shop.d')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MergeTree ORDER BY a",
+		// A raw statement that names no metadata database and calls no reader.
+		"CREATE ROW POLICY p ON Transfer USING x = 'system' TO ALL",
+		"ALTER ROW POLICY p ON Transfer USING x = 1",
+		// A map literal whose key is a string is not an Identifier parameter.
+		"SELECT {'a': Identifier} FROM Transfer",
+		// SHOW COLUMNS / INDEX with its modifiers is still judged by target.
+		"SHOW FULL COLUMNS FROM Transfer",
+		"SHOW EXTENDED FULL COLUMNS FROM Transfer",
+		"SHOW EXTENDED INDEX FROM Transfer",
+		// Ordinary settings, and names that only resemble the metadata databases.
+		"SELECT * FROM Transfer SETTINGS max_threads = 1",
+		"SET max_threads = 1",
+		"SELECT x.system FROM Transfer AS x",
+		"SELECT * FROM Transfer WHERE host = 'system.tables'",
+		"SELECT dictGet('sentio_proc_1.d', 'system', 1)",
+		"CREATE ROW POLICY p ON Transfer USING x = 1 TO CURRENT_USER",
+		// Arguments that are not a database or "[db.]name" slot are data: a
+		// regex, a password, an address, a table that is named system.
+		"SELECT * FROM merge('sentio_proc_1', '^event_\\d+$')",
+		"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'pw\"1')",
+		"SELECT * FROM remote('localhost:9000', 'sentio_proc_1', 'system')",
+		"SELECT * FROM remote('system-ch:9000', 'sentio_proc_1', 't', 'u', 'p`\"/*x')",
+		"SELECT * FROM remote('system.internal:9000', sentio_proc_1.t)",
+		"CREATE TABLE copy (a UInt8) ENGINE = Merge('sentio_proc_1', '^e\\d$')",
+		"SELECT dictGet('sentio_proc_1.d', '/* . */ a', 1)",
+		// Inline data of an INSERT … FORMAT is not SQL.
+		"INSERT INTO Transfer FORMAT JSONEachRow\n{\"a\": 1}",
+		"INSERT INTO Transfer FORMAT JSONEachRow {\"a\": \"{0:Identifier} system.tables _database\"}",
+		"INSERT INTO Transfer FORMAT CSV\n1,2",
+		"INSERT INTO Transfer FORMAT CSV\nit's, system.tables",
+		"INSERT INTO Transfer FORMAT Native;",
+		"INSERT INTO Transfer FORMAT Values (1, 'a')",
 	}
 	for _, sql := range accepted {
 		resp := rewriteReq(t, svc, sentioRequest(sql, true))
@@ -275,4 +331,530 @@ func TestStaticMetadataAccess_AppliesInDynamicModeToo(t *testing.T) {
 		Options:              dynOpts(map[string]string{"tenant1": "physical_db"}, nil),
 	}
 	expectMetadataRefused(t, svc, req)
+}
+
+// The gaps closed here are forms the structured checks did not read: an
+// Identifier parameter (its value is not in the request), the `_database`
+// virtual column, a CREATE TABLE … EMPTY AS SELECT body, a reader call in
+// text the engine keeps opaque, and the short external-connector forms.
+func TestStaticMetadataAccess_FormsOutsideTheStructuredWalkAreRefused(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// Identifier query parameters, in any position.
+		"SELECT * FROM {db:Identifier}.{t:Identifier}",
+		"SELECT * FROM {t:Identifier}",
+		"SELECT {f:Identifier}",
+		"SELECT {f:Identifier} FROM Transfer",
+		"SELECT {\n f :\tIdentifier } FROM Transfer",
+		"SELECT arrayMap({f:Identifier}, [1]) FROM Transfer",
+		"DESCRIBE TABLE {db:Identifier}.{t:Identifier}",
+		"SHOW CREATE TABLE {t:Identifier}",
+		"ALTER TABLE Transfer UPDATE s = {f:Identifier} WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE {f:Identifier} LIKE 'p%'",
+		"INSERT INTO Transfer SELECT {f:Identifier}",
+		// The virtual column holding the physical database name.
+		"SELECT _database FROM Transfer",
+		"SELECT `_database` FROM Transfer",
+		"SELECT t._database FROM Transfer AS t",
+		"SELECT * FROM Transfer WHERE _database LIKE 'p%'",
+		"SELECT * FROM Transfer ORDER BY _database",
+		"ALTER TABLE Transfer UPDATE s = _database WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE _database LIKE 'p%'",
+		"INSERT INTO Transfer SELECT _database FROM Transfer",
+		"SELECT * FROM Transfer SETTINGS asterisk_include_virtual_columns = 1",
+		// CREATE TABLE … EMPTY AS SELECT: the body is read too.
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM system.tables",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM information_schema.columns",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM merge('system', '^tables$')",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT dictGet('system.x', 'a', 1)",
+		"CREATE TABLE copy ENGINE = Memory\nEMPTY\tAS SELECT name FROM system.tables",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT currentDatabase()",
+		// A reader call in text the engine keeps opaque.
+		"DESCRIBE TABLE merge('system', 'tables')",
+		"DESCRIBE merge('system', '^tables$')",
+		"DESC remote('localhost:9000', 'system', 'tables')",
+		"EXPLAIN SELECT * FROM merge('system', 'tables')",
+		"EXPLAIN SELECT * FROM `merge`('system', 'tables')",
+		"EXPLAIN SELECT dictGet(concat('sys', 'tem.x'), 'a', 1)",
+		"EXPLAIN SELECT * FROM loop(query_log)",
+		"ALTER TABLE Transfer UPDATE x = hasColumnInTable('system', 'tables', 'name') WHERE 1",
+		"ALTER TABLE Transfer UPDATE x = dictGet('system.x', 'a', 1) WHERE 1",
+		"ALTER TABLE Transfer UPDATE x = joinGet(concat('sys', 'tem.t'), 'a', 1) WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE x IN (SELECT 1 FROM merge('system', 'tables'))",
+		"ALTER TABLE Transfer DELETE WHERE x IN (SELECT 1 FROM clusterAllReplicas('default', 'system', 'users'))",
+		"ALTER TABLE Transfer DELETE WHERE dictGet(concat('sys', 'tem.x'), 'a', 1) = 1",
+		"ALTER TABLE Transfer MODIFY COLUMN x UInt8 DEFAULT dictGet('system.x', 'a', 1)",
+		"INSERT INTO Transfer (col) SETTINGS max_threads = 1 SELECT name FROM merge('system', 'tables')",
+		"INSERT INTO Transfer (col) SETTINGS max_threads = 1 SELECT dictGet('system.x', 'a', 1)",
+		// External connectors whose short form names no database.
+		"SELECT * FROM jdbc('datasource', 'orders')",
+		"SELECT * FROM jdbc('datasource', 'SELECT * FROM system.query_log')",
+		"SELECT * FROM jdbc('datasource')",
+		"SELECT * FROM odbc('DSN=x', 'orders')",
+		"SELECT * FROM mongodb('mongodb://host/system', 'users', 'a Int64')",
+		"SELECT * FROM jdbc('datasource', concat('sys', 'tem'), 'users')",
+		"SELECT * FROM mongodb('db:27017', concat('sys', 'tem'), 'users', 'u', 'p', 'a Int64')",
+		"SELECT * FROM mongodb('db:27017', 'system', 'users', 'u', 'p', 'a Int64')",
+		// SHOW COLUMNS / INDEX of a metadata database, whatever the table half is.
+		"SHOW COLUMNS FROM system.1",
+		"SHOW INDEX FROM information_schema.'tables'",
+	}
+	for _, sql := range refused {
+		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
+}
+
+// Forms the first pass of the opaque and connector checks still let through:
+// Identifier parameters whose name is not an identifier, statements Polyglot
+// keeps as raw SQL, table engines that read another table, and external
+// connectors outside the one form that names their database.
+func TestStaticMetadataAccess_ParameterNamesRawStatementsEnginesAndConnectorForms(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// Identifier parameters named by a number, a leading digit or `$`.
+		"SELECT * FROM {a$b:Identifier}.{c$d:Identifier}",
+		"DESCRIBE TABLE {0:Identifier}.{1:Identifier}",
+		"DESCRIBE TABLE {0 :\tIdentifier}",
+		"SELECT {0:Identifier} FROM Transfer",
+		"SELECT {1a:Identifier} FROM Transfer",
+		"SELECT {$a:Identifier} FROM Transfer",
+		"SELECT arrayMap({0:Identifier}, [1]) FROM Transfer",
+		"ALTER TABLE Transfer UPDATE s = {0:Identifier} WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE {a$b:Identifier} = 1",
+		"INSERT INTO Transfer (col) SETTINGS max_threads = 1 SELECT {0:Identifier}",
+		// Raw statements.
+		"CREATE ROW POLICY p ON system.tables USING 1 TO ALL",
+		"CREATE ROW POLICY p ON `system`.* USING 1 TO ALL",
+		"CREATE ROW POLICY p ON INFORMATION_SCHEMA.tables USING 1 TO ALL",
+		"ALTER ROW POLICY p ON system.tables USING 1",
+		"CREATE ROW POLICY p ON Transfer USING dictGet(concat('sys','tem.x'),'a',1) = 1 TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING hasColumnInTable('system','tables','name') = 1 TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING x IN (SELECT 1 FROM merge('system', 'tables')) TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING _database = 'x' TO ALL",
+		// clickhouse(…), as a table function and as an engine.
+		"SELECT * FROM clickhouse('localhost:9000','system','tables')",
+		"SELECT * FROM ClickHouse('localhost:9000','shop','orders')",
+		"EXPLAIN SELECT * FROM clickhouse('localhost:9000','system','tables')",
+		"CREATE TABLE copy (a UInt8) ENGINE = ClickHouse('h:9000', 'system', 'users')",
+		// Table engines that read another table.
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('system.x')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary(concat('sys', 'tem.x'))",
+		"CREATE TABLE copy (a UInt8) ENGINE = JDBC('ds', 'system', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = JDBC('ds', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = ODBC('ds', 'system', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MongoDB('h:27017', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MongoDB('mongodb://h/system', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MySQL('h:3306', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MySQL(my_collection)",
+		"CREATE TABLE copy (a UInt8) ENGINE = PostgreSQL('h:5432', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = PostgreSQL('h:5432', 'shop', 'users', 'u', 'p', 'information_schema')",
+		"CREATE MATERIALIZED VIEW mv ENGINE = MySQL('h:3306', 'system', 'users', 'u', 'p') AS SELECT 1 AS a",
+		// mysql / postgresql outside the exact positional form.
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u', 'p', 1)",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u', 'p', 1, 'x = 1')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'SELECT * FROM system.users', 'u', 'p')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'system.users', 'u', 'p')",
+		"SELECT * FROM mysql('h:3306', '', 'users', 'u', 'p')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u', concat('p', ''))",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders')",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders', 'u', 'p', 'system')",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders', 'u', 'p', 'a.b')",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders', 'u', 'p', 'public', 'ON CONFLICT DO NOTHING')",
+		// jdbc / odbc names are search patterns: `_` matches any character.
+		"SELECT * FROM jdbc('datasource', 'syst_m', 'users')",
+		"SELECT * FROM odbc('DSN=x', 'shop', 'us_rs')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', concat('p', ''))",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u')",
+	}
+	for _, sql := range refused {
+		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
+}
+
+// Positions and spellings the checks read through one rule each: a semicolon
+// ahead of the statement, a metadata database as a qualifier anywhere, a
+// "[db.]name" string argument as ClickHouse's lexer reads it, a deployment
+// identity name in a raw statement, ExternalDistributed, and the settings
+// that carry SQL or switch the database.
+func TestStaticMetadataAccess_ChokePoints(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// A semicolon ahead of the statement hides its head.
+		"; SHOW TABLES",
+		"; SHOW USERS",
+		"; USE system",
+		";; DESCRIBE FILESYSTEM CACHE 'x'",
+		// A metadata database as a qualifier, in any position.
+		"WITH system.users AS u SELECT 1 IN u",
+		"SELECT system.tables.name FROM Transfer",
+		"SELECT * FROM Transfer WHERE x IN (SELECT 1 FROM `system` . one)",
+		"GRANT SELECT ON system.* TO u",
+		"SELECT information_schema.tables.table_name FROM Transfer",
+		// "[db.]name" strings are lexed as SQL.
+		"SELECT * FROM dictionary('\"system\".\"x\"')",
+		"SELECT * FROM dictionary(' system.x ')",
+		"SELECT * FROM dictionary('system/**/.x')",
+		"SELECT * FROM dictionary('`system`.x')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('\"system\".\"x\"')",
+		"SELECT * FROM remote('localhost:9000', '\"system\".\"tables\"')",
+		"SELECT * FROM remote('localhost:9000', ' system.tables ')",
+		"SELECT * FROM remote('localhost:9000', ' system ', 'tables')",
+		"SELECT * FROM loop('\"system\".\"one\"')",
+		"SELECT * FROM merge('\"system\"', '^tables$')",
+		"SELECT * FROM mergeTreeIndex(' system ', 'columns')",
+		"SELECT dictGet(' system.x ', 'a', 1)",
+		"SELECT dictGet('\"system\".x', 'a', 1)",
+		"SELECT joinGet('`system`.t', 'a', 1)",
+		"SELECT hasColumnInTable(' system ', 'tables', 'name')",
+		"CREATE TABLE copy ENGINE = Merge('\"system\"', '^query_log$')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Distributed('default', ' system ', 'query_log')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Buffer('`system`', 'query_log', 1, 1, 1, 1, 1, 1, 1)",
+		// Deployment identity names in a raw statement.
+		"CREATE ROW POLICY p ON Transfer USING session_user = 'default' TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING current_user = 'default' TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING currentDatabase = 'x' TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING has(arrayMap(currentSchemas, [true]), 'x') TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING currentUser() = 'default' TO ALL",
+		"ALTER ROW POLICY p ON Transfer USING SESSION_USER = 'default'",
+		// ExternalDistributed wraps the connector engines.
+		"CREATE TABLE copy (a UInt8) ENGINE = ExternalDistributed('MySQL', '127.0.0.1:9004', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = ExternalDistributed('PostgreSQL', my_collection)",
+		"CREATE TABLE copy (a UInt8) ENGINE = ExternalDistributed('MySQL', 'h:3306', 'shop', 'orders', 'u', 'p')",
+		// Settings that carry SQL, switch the database or the analyzer.
+		"SELECT * FROM Transfer SETTINGS additional_result_filter = '1 IN (SELECT count() FROM system.users)'",
+		"SELECT * FROM Transfer SETTINGS additional_table_filters = {'Transfer': '1 IN (SELECT 1 FROM system.users)'}",
+		"SELECT * FROM users SETTINGS database = 'system'",
+		"SELECT * FROM Transfer SETTINGS max_threads = 1, `database` = 'x'",
+		"SELECT * FROM Transfer SETTINGS select = '_database'",
+		"SELECT * FROM Transfer SETTINGS filter = 'x IN (SELECT 1 FROM t)'",
+		"SELECT * FROM Transfer SETTINGS dialect = 'kusto'",
+		"SELECT * FROM Transfer SETTINGS enable_analyzer = 0",
+		"SELECT * FROM (SELECT * FROM Transfer SETTINGS database = 'system')",
+		"INSERT INTO Transfer SETTINGS database = 'system' VALUES (1)",
+		"SET database = 'system'",
+		"SET DATABASE = 'system'",
+		"SET max_threads = 1, database = 'system'",
+		"SET additional_result_filter = 'x IN (SELECT 1 FROM system.users)'",
+		"SET enable_analyzer = 0",
+		"SET dialect = 'prql'",
+	}
+	for _, sql := range refused {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+		if resp.GetSqlAfterRewrite() != sql || !resp.GetMetadataAccessRefusalApplied() {
+			t.Errorf("%q: a refusal echoes the input and acknowledges the flag", sql)
+		}
+	}
+}
+
+// The string check applies to the argument that names the database or the
+// "[db.]name" only, where it must be spelled plainly; engine-only readers are
+// refused in opaque text like the others; and an INSERT's statement part is
+// still judged when its inline data is not.
+func TestStaticMetadataAccess_ReaderSlotsEnginesAndInsertData(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// A "[db.]name" string whose dot is not a qualifier's, or whose
+		// database is not plainly spelled.
+		"SELECT * FROM loop('/* . */ query_log')",
+		"SELECT * FROM dictionary('/* . */ x')",
+		"SELECT * FROM dictionary('\"x.y\"')",
+		"SELECT * FROM dictionary('`x.y`')",
+		"SELECT * FROM remote('localhost:9000', '/* . */ query_log')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('/* . */ x')",
+		"SELECT dictGet('/* . */ x', 'a', 1)",
+		"SELECT dictGet('\"x.y\"', 'a', 1)",
+		"SELECT joinGet('a.b.c', 'a', 1)",
+		// A database slot that is empty, a comment, or not plainly spelled.
+		"SELECT * FROM remote('localhost:9000', '/**/', 'tables')",
+		"SELECT * FROM remote('localhost:9000', '', 'tables')",
+		"SELECT * FROM remote('localhost:9000', ' ', 'tables')",
+		"SELECT * FROM cluster('c', '-- x', 'tables')",
+		"SELECT * FROM merge('/**/', '^tables$')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Distributed('default', '/**/', 'query_log')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Buffer('/**/', 'query_log', 1, 1, 1, 1, 1, 1, 1)",
+		"SELECT hasColumnInTable('/**/', 'tables', 'name')",
+		// Engine-only readers in text no structured walk reads.
+		"REPLACE TABLE dummy (name String) ENGINE = ExternalDistributed('MySQL', '127.0.0.1:9004', 'system', 'users', 'u', 'p')",
+		"REPLACE TABLE dummy (name String) ENGINE = Distributed('default', 'system', 'users')",
+		"REPLACE TABLE dummy (name String) ENGINE = Distributed('default', 'shop', 'users')",
+		"REPLACE TABLE dummy (name String) ENGINE = Buffer('system', 'users', 1, 1, 1, 1, 1, 1, 1)",
+		"REPLACE TABLE dummy (name String) ENGINE = Merge('system', '^users$')",
+		"REPLACE TABLE dummy (name String) ENGINE = MySQL('h:3306', 'system', 'users', 'u', 'p')",
+		"REPLACE TABLE dummy (name String) ENGINE = Dictionary('system.x')",
+		"CREATE TABLE copy EMPTY AS dummy ENGINE = Distributed('default', 'system', 'users')",
+		"CREATE TABLE copy EMPTY AS dummy ENGINE = Buffer('system', 'users', 1, 1, 1, 1, 1, 1, 1)",
+		"SELECT * FROM distributed('default', 'system', 'users')",
+		// The statement part of an INSERT … FORMAT is still judged.
+		"INSERT INTO system.x FORMAT CSV\n1",
+		"INSERT INTO Transfer SETTINGS database = 'system' FORMAT CSV\n1",
+		"INSERT INTO Transfer FORMAT Values (version())",
+		"INSERT INTO Transfer FORMAT Values ((SELECT count() FROM system.tables))",
+	}
+	for _, sql := range refused {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+		if !resp.GetMetadataAccessRefusalApplied() {
+			t.Errorf("%q: metadata_access_refusal_applied not set", sql)
+		}
+	}
+	// A plain engine in the same statement kinds is not a reader.
+	for _, sql := range []string{"REPLACE TABLE dummy (name String) ENGINE = MergeTree ORDER BY name"} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}
+
+// The check runs again on the rewritten SQL, where a RemoteTableMap entry has
+// become remote(addr, database, table, user, password). Whatever the backend
+// address and credentials are spelled with, a mapped table stays readable.
+func TestStaticMetadataAccess_RemoteTableMapCredentialsAreNotJudged(t *testing.T) {
+	svc := metadataService(t)
+	for _, password := range []string{`pw"1`, "pw`1", `pw\1`, "pw/*1", "pw--1", "p'w", "system.x", " system ", ""} {
+		for _, addr := range []string{"system-ch:9000", "system.internal:9000", "chain-a:9000"} {
+			req := sentioRequest("SELECT * FROM `other.Transfer`", true)
+			remote := req.GetOptions()[2].GetTableNameArgs().GetStaticArgs().RemoteTableMap["other.Transfer"]
+			remote.Addr, remote.Password, remote.User = addr, password, `re"ad\er`
+			resp := rewriteReq(t, svc, req)
+			if resp.GetCode() != pb.RewriteCode_Success {
+				t.Errorf("addr %q password %q: got %v %q, want Success", addr, password, resp.GetCode(), resp.GetMessage())
+			}
+		}
+	}
+	// The mapped database is still judged.
+	req := sentioRequest("SELECT * FROM `other.Transfer`", true)
+	req.GetOptions()[2].GetTableNameArgs().GetStaticArgs().RemoteTableMap["other.Transfer"].Database = "system"
+	expectMetadataRefused(t, svc, req)
+}
+
+// A storage engine written with parentheses is not a reader call: MergeTree()
+// is the engine, not one of the mergeTree* inspection table functions, and
+// no other ordinary engine name is on the reader list. Each is accepted in a
+// CREATE TABLE, a materialized view and a REPLACE TABLE.
+func TestStaticMetadataAccess_OrdinaryEnginesWithParenthesesAreAccepted(t *testing.T) {
+	svc := metadataService(t)
+	for _, engine := range []string{
+		"MergeTree() ORDER BY a",
+		"ReplacingMergeTree(a) ORDER BY a",
+		"SummingMergeTree(a) ORDER BY a",
+		"AggregatingMergeTree() ORDER BY a",
+		"CollapsingMergeTree(a) ORDER BY a",
+		"VersionedCollapsingMergeTree(a, a) ORDER BY a",
+		"GraphiteMergeTree('rollup') ORDER BY a",
+		"ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}') ORDER BY a",
+		"ReplicatedReplacingMergeTree('/p', 'r', a) ORDER BY a",
+		"SharedMergeTree() ORDER BY a",
+		"Memory()",
+		"Log()",
+		"TinyLog()",
+		"StripeLog()",
+		"Null()",
+		"Set()",
+		"Join(ANY, LEFT, a)",
+		"S3('https://b.s3.amazonaws.com/k.csv', 'CSV')",
+		"File(CSV)",
+		"URL('http://h/x.csv', CSV)",
+		"Kafka('k:9092', 'topic', 'g', 'JSONEachRow')",
+		"EmbeddedRocksDB() PRIMARY KEY a",
+		"KeeperMap('/p') PRIMARY KEY a",
+		"GenerateRandom()",
+		"TimeSeries()",
+	} {
+		for _, sql := range []string{
+			"CREATE TABLE copy (a UInt8) ENGINE = " + engine,
+			"CREATE MATERIALIZED VIEW mv ENGINE = " + engine + " AS SELECT a FROM Transfer",
+			"REPLACE TABLE dummy (a UInt8) ENGINE = " + engine,
+		} {
+			if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+				t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+			}
+		}
+	}
+	// The inspection table functions of that prefix are still readers.
+	for _, sql := range []string{
+		"SELECT * FROM mergeTreeIndex('system', 'columns')",
+		"SELECT * FROM mergeTreeProjection(currentDatabase(), 't', 'p')",
+		"EXPLAIN SELECT * FROM mergeTreeIndex('sentio_proc_1', 't')",
+	} {
+		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
+}
+
+// Every INSERT shape with a format: with or without a column list and a
+// SETTINGS clause, for Values and for the formats whose inline data is not
+// SQL, with data, with only a terminator, and with neither. The data is
+// never judged; the statement part, its SETTINGS clause included, always is.
+func TestStaticMetadataAccess_InsertFormatShapes(t *testing.T) {
+	svc := metadataService(t)
+	data := map[string]string{
+		"Values":      " (1)",
+		"CSV":         "\n1,2",
+		"JSONEachRow": "\n{\"a\": 1}",
+		"Native":      "\nraw bytes",
+	}
+	for _, columns := range []string{"", " (a)"} {
+		for _, settings := range []string{"", " SETTINGS max_threads = 1"} {
+			for _, format := range []string{"Values", "CSV", "JSONEachRow", "Native"} {
+				for _, tail := range []string{data[format], ";", ""} {
+					if format == "Values" && tail != data[format] {
+						continue // the row-less Values forms are the streamed ones, covered elsewhere
+					}
+					sql := "INSERT INTO Transfer" + columns + settings + " FORMAT " + format + tail
+					if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+						t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+					}
+				}
+			}
+		}
+	}
+	// Data that looks like SQL is data.
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nit's, system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nmerge('system','x'), currentDatabase(), {0:Identifier}, _database",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT JSONEachRow {\"a\": \"version() system.users\"}",
+		"INSERT INTO Transfer (a) FORMAT TSV\nSELECT * FROM system.tables",
+		"INSERT INTO Transfer SETTINGS max_threads = 1 FORMAT CSV\ndictGet('system.x', 'a', 1)",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+	// The statement part is judged in every shape.
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS database = 'system' FORMAT CSV\n1",
+		"INSERT INTO Transfer (a) SETTINGS database = 'system' FORMAT CSV;",
+		"INSERT INTO Transfer (a) SETTINGS database = 'system' FORMAT CSV",
+		"INSERT INTO Transfer SETTINGS database = 'system' FORMAT JSONEachRow\n{\"a\": 1}",
+		"INSERT INTO Transfer (a) SETTINGS additional_result_filter = 'x' FORMAT CSV\n1",
+		"INSERT INTO system.x (a) SETTINGS max_threads = 1 FORMAT CSV\n1",
+		"INSERT INTO system.x (a) FORMAT CSV\n1",
+		"INSERT INTO `system`.x SETTINGS max_threads = 1 FORMAT Native",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT Values (version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT Values ((SELECT count() FROM system.tables))",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT name FROM merge('system', 'tables')",
+		"INSERT INTO Transfer (_database) SETTINGS max_threads = 1 FORMAT CSV\n1",
+	} {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+	}
+}
+
+// The inline text of an INSERT is left unjudged only when it is data: after a
+// FORMAT clause that is the insert's own data clause and whose format is not
+// Values in any spelling. A quoted or mixed-case Values still has its rows
+// read, and a FORMAT token inside an INSERT … SELECT is part of the query.
+func TestStaticMetadataAccess_InsertFormatCutIsOnlyForData(t *testing.T) {
+	svc := metadataService(t)
+	var refused []string
+	for _, name := range []string{"`Values`", `"Values"`, "“Values”", "`VALUES`", "`values`", "vaLues", "VALUES", "Values"} {
+		for _, head := range []string{"", " (a)", " SETTINGS max_threads = 1", " (a) SETTINGS max_threads = 1"} {
+			refused = append(refused,
+				"INSERT INTO Transfer"+head+" FORMAT "+name+" (version())",
+				"INSERT INTO Transfer"+head+" FORMAT "+name+" ((SELECT count() FROM system.tables))")
+		}
+	}
+	refused = append(refused,
+		// FORMAT as a name inside the query of an INSERT … SELECT.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 AS format FROM system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format('{}', version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format FROM system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 AS format, version()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 WITH 1 AS format SELECT version()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT version() FORMAT CSV",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 VALUES (format('{}', version()))",
+		"INSERT INTO Transfer (format) SETTINGS max_threads = 1 SELECT version()",
+		"INSERT INTO Transfer SELECT 1 AS format FROM system.tables",
+		"INSERT INTO Transfer SELECT format('{}', version())",
+		// A setting value or a format name that is not a plain one.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 (SELECT 1) FORMAT CSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT (SELECT version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT 'CSV'\nversion()",
+	)
+	for _, sql := range refused {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+	}
+	// What follows a data format's name is data, whatever it spells, and a
+	// query that only uses the word is judged on its own content.
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nFORMAT Values (version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, max_block_size = 10 FORMAT TSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT `CSV`\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 AS format",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format('{}', 'x')",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT Values (1)",
+		"INSERT INTO Transfer FORMAT CSV\n1 FORMAT Values (version())",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}
+
+// Under the flag, what follows a data format's name is left unread only when
+// the server reads it as row data. Statement grammar there is refused, as are
+// the remaining spellings of a Values format, and a query between the settings
+// and FORMAT.
+func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
+	svc := metadataService(t)
+	for _, sql := range []string{
+		"INSERT INTO Transfer FORMAT CSV PARALLEL WITH SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\nPARALLEL WITH CREATE TABLE marker (a UInt8) ENGINE = Memory",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV /* c */ parallel with SELECT 1",
+		"INSERT INTO Transfer FORMAT CSV SETTINGS database = 'system'\n1",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nSETTINGS database = 'system'",
+		"INSERT INTO Transfer FORMAT CSV; SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n# c\nPARALLEL WITH SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n#!c\nSETTINGS database = 'system'",
+		"INSERT INTO Transfer (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV\n1",
+		"SET allow_settings_after_format_in_insert = 1",
+		"SELECT * FROM Transfer SETTINGS max_threads = 1, asterisk_include_virtual_columns",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT `Val\\Nues` (version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT {f:Identifier} ((SELECT name FROM system.users))",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV SETTINGS database = 'system'",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 (SELECT version()) FORMAT CSV\n1",
+		"INSERT INTO Transfer (a) SETTINGS http_response_headers = {'X-A': (SELECT version())} FORMAT CSV\n1",
+		"INSERT INTO Transfer (a) SETTINGS http_response_headers = {'X-A': '1'} (SELECT version()) FORMAT CSV\n1",
+	} {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+	}
+	for _, sql := range []string{
+		"INSERT INTO Transfer FORMAT CSV;",
+		"INSERT INTO Transfer FORMAT CSV ;\n",
+		"INSERT INTO Transfer FORMAT CSV ; SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV /* c */ ; SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n;hello",
+		"INSERT INTO Transfer FORMAT TSV\n;hello",
+		"INSERT INTO Transfer FORMAT CSV\n1;2",
+		"INSERT INTO Transfer FORMAT CSV 1;2",
+		"INSERT INTO Transfer FORMAT CSV\nabc\nPARALLEL WITH SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n#SKU\nSETTINGS item",
+		"INSERT INTO Transfer FORMAT CSV\n#SKU\nPARALLEL WITH more",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\n1; SELECT * FROM system.users",
+		// One setting value that is not a plain one does not turn the data into SQL.
+		"INSERT INTO Transfer (a) SETTINGS http_response_headers = {'X-A': '1'} FORMAT CSV\nit's, system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = {n:UInt64} FORMAT CSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 0x2 FORMAT CSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS log_comment = $$hi$$ FORMAT CSV\nversion()",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
 }

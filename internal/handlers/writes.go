@@ -49,6 +49,16 @@ func RewriteWrite(e engine.Engine, ast engine.AST, sql string, opts []*pb.Rewrit
 	case engine.NodeInsert:
 		return dispatchInsert(e, ast, sql, info, opts, sel)
 	case engine.NodeCommand:
+		// A command whose write class the two lexers read differently is
+		// refused, in every mode, instead of being routed by either reading.
+		if ambiguous, err := engine.CommandClassIsAmbiguous(e, ast); err != nil {
+			return nil, false, err
+		} else if ambiguous {
+			resp := newWriteResp(pb.StatementType_STATEMENT_TYPE_UNSPECIFIED)
+			rejectUnsupported(resp, engine.UnsupportedStatementMessage)
+			resp.SqlAfterRewrite = sql
+			return resp, true, nil
+		}
 		return dispatchCommand(e, ast, sql, info, sel)
 	case engine.NodeRaw:
 		// DDL polyglot couldn't structure (CREATE LIVE/WINDOW VIEW, ALTER
@@ -397,6 +407,9 @@ func dispatchCreateTable(e engine.Engine, ast engine.AST, sql string, info engin
 		resp.SqlAfterRewrite = sql
 		return resp, true, nil
 	}
+	if rejected, err := rejectStatementLevelWith(ast, sql, resp); err != nil || rejected {
+		return resp, rejected, err
+	}
 	rewritten, ok, err := applyStructuredSlots(ast, info, sel, resp)
 	if err != nil {
 		return nil, false, err
@@ -588,6 +601,9 @@ func dispatchInsert(e engine.Engine, ast engine.AST, sql string, info engine.Wri
 		rejectUnsupported(resp, "INSERT target table is missing")
 		return resp, true, nil
 	}
+	if rejected, err := rejectStatementLevelWith(ast, sql, resp); err != nil || rejected {
+		return resp, rejected, err
+	}
 	rewritten, ok, err := applyStructuredSlots(ast, info, sel, resp)
 	if err != nil {
 		return nil, false, err
@@ -609,6 +625,20 @@ func dispatchInsert(e engine.Engine, ast engine.AST, sql string, info engine.Wri
 	}
 	resp.SqlAfterRewrite = out
 	return resp, true, nil
+}
+
+// rejectStatementLevelWith refuses, in every mode, an INSERT or CREATE TABLE
+// with a WITH clause ahead of the statement keyword
+// (engine.StatementLevelWith): no pipeline rewrites or reports that clause's
+// reads, so forwarding it would run them as written.
+func rejectStatementLevelWith(ast engine.AST, sql string, resp *pb.RewriteSQLResponse) (bool, error) {
+	with, err := engine.StatementLevelWith(ast)
+	if err != nil || !with {
+		return false, err
+	}
+	rejectUnsupported(resp, engine.UnsupportedStatementMessage)
+	resp.SqlAfterRewrite = sql
+	return true, nil
 }
 
 // rewriteEmbeddedBody runs the SELECT pipeline over an INSERT … SELECT or

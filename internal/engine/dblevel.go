@@ -220,8 +220,11 @@ func parseShowTableThenDatabase(e Engine, sql string, toks []rawToken, i int, in
 	if i < len(toks) {
 		if name, ok := parsedIdentifierAt(e, sql, toks[i]); ok && name != "" {
 			if i+2 < len(toks) && toks[i+1].TokenType == "DOT" {
+				// The qualifier is the statement's database even when the
+				// table half does not reduce to a name: policy must see it
+				// (the table stays unresolved, which the handler refuses).
+				info.DB, info.DBResolved, info.HasDBClause = name, true, true
 				if table, ok := parsedIdentifierAt(e, sql, toks[i+2]); ok && table != "" {
-					info.DB, info.DBResolved, info.HasDBClause = name, true, true
 					info.ShowTable, info.ShowTableResolved = table, true
 					i += 3
 					tableConsumed = true

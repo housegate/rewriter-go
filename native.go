@@ -104,6 +104,10 @@ func finalize(resp *pb.RewriteSQLResponse, ast engine.AST, sql string, ec pb.Exi
 					param := false
 					if err == nil && !column {
 						param, err = engine.HasIdentifierParameter(ast)
+						// The parsed tree shows only a parameter named by an
+						// identifier; `{0:Identifier}` and `{a$b:Identifier}`
+						// are read from the statement's tokens.
+						param = param || engine.IdentifierParameterToken(e, sql)
 						if err == nil && !param {
 							return
 						}

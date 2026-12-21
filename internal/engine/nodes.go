@@ -411,34 +411,37 @@ func CreateTableStorage(e Engine, ast AST) (engines []StorageEngine, settings []
 		}
 		return engines, settings, true, nil
 	}
+	// The Raw actions are read as one text joined with ", ": Polyglot splits
+	// a setting list at its commas (`RESET SETTING a, b` is the actions
+	// "RESET SETTING a" and "b"), and the joined text makes the list whole
+	// again. An `ALTER TABLE … UPDATE` is a command node whose whole text can
+	// carry a MODIFY / RESET SETTING action beside the UPDATE.
+	var text string
 	if body, isAlterTable := root[NodeAlterTable].(map[string]any); isAlterTable {
+		var raws []string
 		actions, _ := body["actions"].([]any)
 		for _, a := range actions {
-			am, ok := a.(map[string]any)
-			if !ok {
-				continue
+			am, _ := a.(map[string]any)
+			if raw, ok := am["Raw"].(map[string]any); ok {
+				if sql, ok := raw["sql"].(string); ok {
+					raws = append(raws, sql)
+				}
 			}
-			raw, ok := am["Raw"].(map[string]any)
-			if !ok {
-				continue
-			}
-			sql, _ := raw["sql"].(string)
-			upper := strings.ToUpper(strings.TrimSpace(sql))
-			if !strings.HasPrefix(upper, "MODIFY SETTING") && !strings.HasPrefix(upper, "RESET SETTING") {
-				continue
-			}
-			keys, kerr := modifySettingKeys(e, sql)
-			if kerr != nil {
-				return nil, nil, false, kerr
-			}
-			settings = append(settings, keys...)
 		}
-		if len(settings) == 0 {
-			return nil, nil, false, nil
+		text = strings.Join(raws, ", ")
+	} else if body, isCommand := root[NodeCommand].(map[string]any); isCommand {
+		if raw, _ := body["this"].(string); classifyWriteCommand(raw) == CmdAlterUpdate {
+			text = raw
 		}
-		return nil, settings, true, nil
 	}
-	return nil, nil, false, nil
+	if text == "" {
+		return nil, nil, false, nil
+	}
+	settings, err = modifySettingKeys(e, text)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return nil, settings, len(settings) > 0, nil
 }
 
 // decodeEngineProperty reads one engine_property node's identifier/argument
@@ -488,69 +491,91 @@ func settingsPropertyKeys(property map[string]any) []string {
 	return out
 }
 
-// modifySettingKeys extracts every setting key from an ALTER TABLE … MODIFY
-// SETTING (`k = v [, …]`) or RESET SETTING (`k [, …]`) action's raw SQL text,
-// which the rewriter forwards verbatim. It fails closed with an error (sealed
-// as UnsupportedStatement) on anything it cannot vet (review round 9, N17):
-// ClickHouse decodes an escaped name (`\Nstorage_policy` applies
+// modifySettingKeys extracts every setting key from the ALTER TABLE … MODIFY
+// SETTING (`k = v [, …]`) and RESET SETTING (`k [, …]`) actions of an ALTER
+// text, which the rewriter forwards verbatim. An action is the unquoted
+// keyword pair MODIFY | RESET then SETTING | SETTINGS, wherever it stands in
+// the token stream (after another action, with any whitespace or comment
+// between the two words). A list runs to the end of the text or to the
+// keyword that starts the next action (alterActionStart): a key spelled like
+// an action verb is still a key, because a MODIFY key is followed by `=` and
+// a RESET key by `,` or the end, which no action keyword is. Whatever follows
+// the list stays in the text the opaque scans read. It fails closed with an error
+// (sealed as UnsupportedStatement) on anything it cannot vet (review round 9,
+// N17): ClickHouse decodes an escaped name (`\Nstorage_policy` applies
 // storage_policy), so every key must be verbatim-safe (settingNameVerbatim:
 // no backslash, no doubled quote) and simple (no dotted compound name), and
-// the list must parse. A value's parenthesized argument list (`disk(…)`) is
-// skipped by depth so its commas never start a new key.
+// the list must parse, with every bracket of its values balanced.
 func modifySettingKeys(e Engine, sql string) ([]string, error) {
 	toks, err := tokenizeRaw(e, sql)
 	if err != nil {
 		return nil, err
 	}
-	settingIdx := -1
-	for i, tok := range toks {
-		if strings.EqualFold(tok.Text, "SETTING") || strings.EqualFold(tok.Text, "SETTINGS") {
-			settingIdx = i
-			break
+	word := func(i int, words ...string) bool {
+		if i >= len(toks) || !opaqueKeyword(toks[i]) {
+			return false
 		}
+		for _, w := range words {
+			if strings.EqualFold(toks[i].Text, w) {
+				return true
+			}
+		}
+		return false
 	}
-	if settingIdx < 0 {
-		return nil, nil
-	}
-	reset := settingIdx > 0 && strings.EqualFold(toks[settingIdx-1].Text, "RESET")
 	var out []string
-	depth := 0
-	expectKey := true
-	for i := settingIdx + 1; i < len(toks); i++ {
-		tok := toks[i]
-		if expectKey {
-			if !isNameTok(tok.TokenType) && !mutationProbeKeywordToken(tok) {
-				return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
-			}
-			if !settingNameVerbatim(tok) {
-				return nil, fmt.Errorf("engine: table setting name %q needs decoding", tok.Source)
-			}
-			next := ""
-			if i+1 < len(toks) {
-				next = toks[i+1].TokenType
-			}
-			if reset && next != "" && next != "COMMA" || !reset && next != "EQ" {
-				return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
-			}
-			out = append(out, tok.Text)
-			expectKey = false
+	for at := 0; at+1 < len(toks); at++ {
+		if !word(at, "MODIFY", "RESET") || !word(at+1, "SETTING", "SETTINGS") {
 			continue
 		}
-		switch tok.TokenType {
-		case "L_PAREN":
-			depth++
-		case "R_PAREN":
-			if depth > 0 {
-				depth--
+		reset := word(at, "RESET")
+		depth := 0
+		expectKey := true
+	list:
+		for i := at + 2; i < len(toks); i++ {
+			tok := toks[i]
+			if expectKey {
+				next := ""
+				if i+1 < len(toks) {
+					next = toks[i+1].TokenType
+				}
+				isKey := reset && (next == "" || next == "COMMA") || !reset && next == "EQ"
+				if !isKey && i > at+2 && alterActionStart(tok) {
+					expectKey = false
+					break list // the next action of the statement
+				}
+				if !isNameTok(tok.TokenType) && !mutationProbeKeywordToken(tok) {
+					return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
+				}
+				if !settingNameVerbatim(tok) {
+					return nil, fmt.Errorf("engine: table setting name %q needs decoding", tok.Source)
+				}
+				if !isKey {
+					return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
+				}
+				out = append(out, tok.Text)
+				expectKey = false
+				continue
 			}
-		case "COMMA":
-			if depth == 0 {
-				expectKey = true
+			// A value's bracket group of any kind — `disk(…)`, an array
+			// `['a', 'b']`, a map `{…}` — is skipped by depth, so a comma
+			// inside it never starts a key.
+			switch tok.TokenType {
+			case "L_PAREN", "L_BRACKET", "L_BRACE":
+				depth++
+			case "R_PAREN", "R_BRACKET", "R_BRACE":
+				depth--
+			case "COMMA":
+				if depth == 0 {
+					expectKey = true
+				}
+			}
+			if depth < 0 {
+				return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
 			}
 		}
-	}
-	if expectKey {
-		return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
+		if expectKey || depth != 0 {
+			return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
+		}
 	}
 	return out, nil
 }
@@ -606,7 +631,10 @@ func decodeNamespaceFunctionRefDetail(fn map[string]any) (namespaceRefDetail, bo
 		}
 		return decodeNamespacePairDetail(NamespaceRefTableFunction, name, args, 0), true
 	}
-	if strings.HasPrefix(lower, "mergetree") {
+	// The mergeTree* inspection table functions (mergeTreeIndex,
+	// mergeTreeProjection, …) take (database, table) first. The bare name is
+	// the MergeTree storage engine, which reads no other table.
+	if lower != "mergetree" && strings.HasPrefix(lower, "mergetree") {
 		return decodeNamespacePairDetail(NamespaceRefTableFunction, name, args, 0), true
 	}
 	// Foreign-connector table functions whose signature carries a
@@ -914,16 +942,23 @@ func decodeTableEngineNamespaceRef(property map[string]any) (NamespaceRef, bool)
 	nameHolder, _ := anon["this"].(map[string]any)
 	name := identName(nameHolder["identifier"])
 	args, _ := anon["expressions"].([]any)
-	var first int
-	switch strings.ToLower(name) {
-	case "remote", "distributed":
-		first = 1
-	case "merge", "buffer":
-		first = 0
-	default:
+	first, ok := tableEngineDatabaseArg(name)
+	if !ok {
 		return NamespaceRef{}, false
 	}
 	return decodeNamespacePair(NamespaceRefTableEngine, name, args, first), true
+}
+
+// tableEngineDatabaseArg returns, for a table engine that reads another table
+// of this server by (database, table), the index of its database argument.
+func tableEngineDatabaseArg(name string) (first int, ok bool) {
+	switch strings.ToLower(name) {
+	case "remote", "distributed":
+		return 1, true
+	case "merge", "buffer":
+		return 0, true
+	}
+	return 0, false
 }
 
 func decodeDictionarySourceNamespaceRef(property map[string]any) (NamespaceRef, bool) {
@@ -1363,7 +1398,7 @@ func walkInsertObjects(body map[string]any, parent readSourceScope, visitor read
 	if target, ok := body["function_target"].(map[string]any); ok {
 		if function, ok := target["function"].(map[string]any); ok {
 			if visitor.sourceFunction != nil {
-				visitor.sourceFunction(nameOf(function))
+				visitor.sourceFunction(functionName(function))
 			}
 			if detail, recognized := decodeNamespaceFunctionRefDetail(function); recognized &&
 				detail.ref.Source == NamespaceRefTableFunction && visitor.namespace != nil {
@@ -1453,7 +1488,7 @@ func walkCreateTableFunctionSource(node any, scope readSourceScope, visitor read
 		return rejectUnknownReadCarrier(identifierFunc, "CREATE AS table function")
 	}
 	if visitor.sourceFunction != nil {
-		visitor.sourceFunction(nameOf(function))
+		visitor.sourceFunction(functionName(function))
 	}
 	if detail, recognized := decodeNamespaceFunctionRefDetail(function); recognized &&
 		detail.ref.Source == NamespaceRefTableFunction && visitor.namespace != nil {
@@ -2336,7 +2371,7 @@ func walkTableSource(node any, scope readSourceScope, visitor readSourceVisitor)
 		}
 		if function, ok := n["function"].(map[string]any); ok {
 			if visitor.sourceFunction != nil {
-				visitor.sourceFunction(nameOf(function))
+				visitor.sourceFunction(functionName(function))
 			}
 			if detail, recognized := decodeNamespaceFunctionRefDetail(function); recognized &&
 				detail.ref.Source == NamespaceRefTableFunction {

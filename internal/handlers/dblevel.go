@@ -360,6 +360,18 @@ func dispatchShowTables(e engine.Engine, ast engine.AST, sql string, info engine
 		if info.ShowWhat == "DICTIONARIES" && (info.ShowFull || info.ShowTemporary) {
 			return passthroughOriginalDB(sql, resp)
 		}
+		if info.ShowWhat != "DICTIONARIES" &&
+			(!info.HasTableClause || !info.ShowTableResolved || (info.HasDBClause && !info.DBResolved)) {
+			// SHOW COLUMNS / INDEX with no table clause at all, or whose
+			// table or database does not reduce to a name (`FROM db.1`,
+			// `FROM 't'`, `FROM t FROM 'db'`): the echo path below is for a
+			// resolved system-database target only, so a target policy
+			// could not read is refused, fail closed.
+			resp.StatementType = pb.StatementType_STATEMENT_TYPE_UNSPECIFIED
+			resp.SqlAfterRewrite = sql
+			rejectDBUnsupported(resp, engine.UnsupportedStatementMessage)
+			return resp, true, nil
+		}
 		if info.HasTableClause && info.ShowTableResolved && info.ShowWhat != "DICTIONARIES" &&
 			(!info.HasDBClause || (info.DBResolved && !nameresolve.IsMetadataDatabase(info.DB))) {
 			// Spec 2026-09-26 R7, amended 2026-11-07: the table resolves as an

@@ -661,8 +661,11 @@ func TestTableRef_StringLookupsAreResolvedOrRefused(t *testing.T) {
 			wantCode: pb.RewriteCode_InvalidRewriteRequest, wantMsg: "protected database phys is not addressable"},
 		{name: "hasColumnInTable mapped", sql: "SELECT hasColumnInTable('db1', 'j', 'v')", wantCode: pb.RewriteCode_Success,
 			wantSQL: "SELECT hasColumnInTable('phys', 'db1.j', 'v')", wantAcc: []string{"db1.j"}},
-		{name: "hasColumnInTable with host prefix", sql: "SELECT hasColumnInTable('localhost', 'db1', 'j', 'v')", wantCode: pb.RewriteCode_Success,
-			wantSQL: "SELECT hasColumnInTable('localhost', 'phys', 'db1.j', 'v')", wantAcc: []string{"db1.j"}},
+		// The host-prefixed form names another server: rewriting it would
+		// send the physical names there, so it is refused.
+		{name: "hasColumnInTable with host prefix", sql: "SELECT hasColumnInTable('localhost', 'db1', 'j', 'v')",
+			wantCode: pb.RewriteCode_InvalidRewriteRequest, wantMsg: "does not resolve through the caller's databases",
+			wantSQL: "SELECT hasColumnInTable('localhost', 'db1', 'j', 'v')"},
 		{name: "hasColumnInTable active table refused", sql: "SELECT hasColumnInTable('db1', 't', 'v')", si: true,
 			wantCode: pb.RewriteCode_InvalidRewriteRequest, wantMsg: `hasColumnInTable target "db1.t" does not resolve`},
 		{name: "hasColumnInTable non-literal db refused", sql: "SELECT hasColumnInTable(concat('db', '1'), 'j', 'v')",
@@ -2753,7 +2756,7 @@ func TestTableRef_HasColumnInTableArgumentsAreNotResplit(t *testing.T) {
 			{"SELECT hasColumnInTable('db1', 'db1.o', 'a')", "db1.db1.o"},
 			{"SELECT hasColumnInTable('', 'db1.o', 'a')", ".db1.o"},
 			{"SELECT hasColumnInTable('', 'o', 'a')", ".o"},
-			{"SELECT hasColumnInTable('localhost:9000', 'db1.t', 'x', 'a')", "db1.t.x"},
+			{"SELECT hasColumnInTable('localhost:9000', 'db1.t', 'x', 'a')", ""}, // a remote-host form is not decoded
 			{"SELECT a FROM db1.o WHERE hasColumnInTable('db1.o', 'y', 'a')", "db1.o.y"},
 		} {
 			cases = append(cases, tablerefCase{name: c.sql, sql: c.sql, si: si,

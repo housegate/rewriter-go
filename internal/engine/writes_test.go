@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -1610,5 +1612,268 @@ func TestSpliceRawTables_dottedDynamicNameQuoted(t *testing.T) {
 		refs[0].DB != "testnet" || refs[0].Table != "tenant1.a" ||
 		refs[1].DB != "testnet" || refs[1].Table != "tenant1.b" {
 		t.Errorf("dotted dynamic name not preserved as single identifier: out=%q refs=%+v", out, refs)
+	}
+}
+
+// The command verbs are matched on lexical tokens: a comment or any
+// whitespace between two keywords is not part of either, so it cannot turn a
+// table write into an unclassified statement that static mode forwards as
+// written. A word inside a string, a quoted identifier or a comment is not a
+// keyword.
+func TestClassifyWriteCommand_keywordsAreLexicalTokens(t *testing.T) {
+	cases := []struct {
+		sql string
+		sub CommandSub
+	}{
+		{"RENAME/*x*/TABLE db1.t1 TO db1.t2", CmdRename},
+		{"RENAME\tTABLE db1.t1 TO db1.t2", CmdRename},
+		{"RENAME\n-- c\nTABLE db1.t1 TO db1.t2", CmdRename},
+		{"rename /* a */ /* b */ table db1.t1 to db1.t2", CmdRename},
+		{"RENAME /* TABLE */ DATABASE a TO b", CmdBareReject},
+		{"RENAME/**/DICTIONARY db.d1 TO db.d2", CmdBareReject},
+		{"EXCHANGE/*x*/TABLES db1.t1 AND db1.t2", CmdExchange},
+		{"EXCHANGE\r\nTABLES db1.t1 AND db1.t2", CmdExchange},
+		{"EXCHANGE /* TABLES */ DICTIONARIES db.d1 AND db.d2", CmdBareReject},
+		{"ALTER /* x */ TABLE db1.t1 UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER\tTABLE db1.t1 /*c*/UPDATE/*c*/ a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db1.t1\nUPDATE\na = 1 WHERE 1", CmdAlterUpdate},
+		{"DETACH /* x */ TABLE db1.t1", CmdBareReject},
+		{"DETACH\nVIEW db1.v", CmdBareReject},
+		{"DETACH/**/TEMPORARY/**/TABLE t", CmdBareReject},
+		{"DETACH -- c\nMATERIALIZED\tVIEW db1.v", CmdBareReject},
+		{"DETACH /* x */ DATABASE db", CmdBareReject},
+		{"DETACH\tDICTIONARY db.d", CmdBareReject},
+		{"ATTACH /* x */ TABLE db1.t1", CmdBareReject},
+		{"ATTACH/**/DATABASE db", CmdBareReject},
+		{"DROP /* x */ DICTIONARY db1.d", CmdBareReject},
+		{"DROP\nDICTIONARY db1.d", CmdBareReject},
+		{"OPTIMIZE/**/TABLE db1.t", CmdBareReject},
+		// Not a keyword: inside a comment, a string or a quoted identifier.
+		{"ATTACH /* TABLE */ GRANT SELECT ON db.t TO u", CmdNone},
+		{"DROP /* DICTIONARY */ USER u", CmdNone},
+		{"ALTER USER `UPDATE` IDENTIFIED BY 'TABLE'", CmdNone},
+		{"SHOW CREATE /* RENAME TABLE */ TABLE db.t", CmdNone},
+	}
+	for _, c := range cases {
+		if got := classifyWriteCommand(c.sql); got != c.sub {
+			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
+		}
+	}
+}
+
+// The cross-table partition actions are recognised whatever separates their
+// words; the single-table forms and FETCH (a Keeper path) stay accepted.
+func TestRawActionIsCrossTable_wordSeparators(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"ATTACH PARTITION 'p' FROM other_db.secret":          true,
+		"ATTACH PARTITION 'p'\nFROM other_db.secret":         true,
+		"ATTACH\tPARTITION 'p'\tFROM\tother_db.secret":       true,
+		"ATTACH PARTITION 'p'/* c */FROM/* c */other.s":      true,
+		"attach part 'x' from other_db.secret":               true,
+		"REPLACE PARTITION 'p'\r\nFROM other_db.secret":      true,
+		"REPLACE/**/PARTITION 'p' FROM other_db.secret":      true,
+		"MOVE PARTITION 'p' TO TABLE other_db.target":        true,
+		"MOVE PARTITION 'p' TO\tTABLE other_db.target":       true,
+		"MOVE PARTITION 'p' TO\n/* c */\nTABLE other.target": true,
+		"MOVE\nPART 'x' TO -- c\nTABLE other_db.target":      true,
+		"ATTACH PARTITION 'p'":                               false,
+		"ATTACH PART 'x'":                                    false,
+		"MOVE PARTITION 'p' TO DISK 'd'":                     false,
+		"MOVE PARTITION 'p' TO VOLUME 'v'":                   false,
+		"MOVE PARTITION 'to table x' TO DISK 'd'":            false,
+		"FETCH PARTITION 'p' FROM '/zk/path'":                false,
+		"DROP PARTITION 'p'":                                 false,
+		"MODIFY COMMENT 'attach partition from x'":           false,
+	} {
+		if got := rawActionIsCrossTable(sql); got != want {
+			t.Errorf("rawActionIsCrossTable(%q) = %v, want %v", sql, got, want)
+		}
+	}
+}
+
+// `//` starts a line comment like `--`, and a “…” or ‘…’ Unicode-quoted body
+// is verbatim (a backslash does not escape its closing quote): neither may
+// hide the keyword that follows. A word that only appears inside a comment or
+// a string does not classify the statement.
+func TestClassifyWriteCommand_slashCommentsAndUnicodeQuotes(t *testing.T) {
+	cases := []struct {
+		sql string
+		sub CommandSub
+	}{
+		{"DETACH//\nTABLE db.x", CmdBareReject},
+		{"DETACH // it's\nTABLE db.x", CmdBareReject},
+		{"DETACH // \"\nVIEW db.x", CmdBareReject},
+		{"ATTACH//\nTABLE db.x", CmdBareReject},
+		{"DROP//\nDICTIONARY db.d", CmdBareReject},
+		{"DROP // USER\r\nDICTIONARY db.d", CmdBareReject},
+		{"ALTER//\nTABLE db.x UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x // c\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"RENAME//\nTABLE db.x TO db.z", CmdRename},
+		{"RENAME // DATABASE\nTABLE db.x TO db.z", CmdRename},
+		{"EXCHANGE//\nTABLES db.x AND db.z", CmdExchange},
+		{"OPTIMIZE//\nTABLE db.x", CmdBareReject},
+		{"ALTER TABLE “x\\” UPDATE/*c*/a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE “x\\”\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE “a””b” UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE t COMMENT COLUMN c ‘a\\’, UPDATE/**/a = 1 WHERE 1", CmdAlterUpdate},
+		// UPDATE only inside a comment, a string or a quoted name.
+		{"ALTER TABLE db.x /* UPDATE */ DELETE WHERE 1", CmdNone},
+		{"ALTER TABLE db.x // UPDATE\nDELETE WHERE 1", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT 'please UPDATE me'", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT ‘please UPDATE me’", CmdNone},
+		{"ALTER TABLE “ UPDATE ” DELETE WHERE 1", CmdNone},
+		{"ALTER TABLE ` UPDATE ` DELETE WHERE 1", CmdNone},
+	}
+	for _, c := range cases {
+		if got := classifyWriteCommand(c.sql); got != c.sub {
+			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
+		}
+	}
+}
+
+// The statement scanner reads what ClickHouse's lexer reads: a line comment
+// ends at the next line feed only (a carriage return is inside it), `$` is a
+// word character, a heredoc needs its closing tag, a word may start with a
+// digit, and the Unicode code points ClickHouse skips as whitespace separate
+// words. None of them may hide, or invent, the keyword that classifies the
+// statement.
+func TestClassifyWriteCommand_scannerMatchesClickHouseLexer(t *testing.T) {
+	cases := []struct {
+		sql string
+		sub CommandSub
+	}{
+		// A carriage return does not end a line comment.
+		{"ALTER TABLE db.x --\r '\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x //\r '\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x #\r '\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"DETACH --\r USER\nTABLE db.x", CmdBareReject},
+		{"ATTACH --\r '\nTABLE db.x", CmdBareReject},
+		{"DROP --\r USER\nDICTIONARY db.d", CmdBareReject},
+		{"RENAME --\r '\nTABLE db.x TO db.z", CmdRename},
+		{"RENAME --\r DATABASE\r\nTABLE db.x TO db.z", CmdRename},
+		{"DETACH -- TABLE\r\nUSER u", CmdNone},
+		// `$` is a word character; a heredoc needs its closing tag.
+		{"ALTER TABLE db.x CLEAR COLUMN IF EXISTS c$$, UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x ON CLUSTER cl$$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x ON CLUSTER $a$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x$$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x ON CLUSTER $$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x MODIFY COMMENT $$ UPDATE $$", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT $t1$ UPDATE $t$ $t1$", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT $t$ x $t$, UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x MODIFY COMMENT $t$UPDATE", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT a$UPDATE", CmdNone},
+		// A word that starts with a digit is one token.
+		{"ALTER TABLE db.x MODIFY COMMENT 1UPDATE", CmdNone},
+		{"ALTER TABLE 1x UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		// ClickHouse's Unicode whitespace separates words.
+		{"ALTER\u200bTABLE db.x UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"DETACH\u00a0TABLE db.x", CmdBareReject},
+		{"DETACH\u2060TABLE db.x", CmdBareReject},
+		{"DETACH\u180eTABLE db.x", CmdBareReject},
+		{"DROP\u200d\u3000DICTIONARY db.d", CmdBareReject},
+		{"\ufeffRENAME\u2028TABLE db.x TO db.z", CmdRename},
+	}
+	for _, c := range cases {
+		if got := classifyWriteCommand(c.sql); got != c.sub {
+			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
+		}
+	}
+}
+
+// A command the statement scanner and the engine tokenizer classify
+// differently is reported, so the handler refuses it instead of routing it by
+// either reading.
+func TestCommandClassIsAmbiguous(t *testing.T) {
+	e := newTestEngine(t)
+	command := func(text string) AST {
+		b, err := json.Marshal(map[string]any{NodeCommand: map[string]any{"this": text}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AST(b)
+	}
+	for text, want := range map[string]bool{
+		// The tokenizer splits a hex number from the word glued to it; the
+		// scanner, like ClickHouse, reads one token.
+		"ALTER TABLE db.x MODIFY COMMENT 0x1FUPDATE":                       true,
+		"RENAME TABLE db.x TO db.z":                                        false,
+		"RENAME/*x*/TABLE db.x TO db.z":                                    false,
+		"RENAME --\r '\nTABLE db.x TO db.z":                                false,
+		"EXCHANGE TABLES db.x AND db.z":                                    false,
+		"ALTER TABLE db.x UPDATE a = 1 WHERE 1":                            false,
+		"ALTER TABLE “x\\” UPDATE a = 1 WHERE 1":                           false,
+		"ALTER TABLE db.x$$ UPDATE a = 1 WHERE 1":                          false,
+		"ALTER\u200bTABLE db.x UPDATE a = 1 WHERE 1":                       false,
+		"ALTER TABLE db.x UPDATE a = $$UPDATE$$ WHERE 'UPDATE' = `UPDATE`": false,
+		"DETACH TABLE db.x":                                                false,
+		"DROP DICTIONARY db.d":                                             false,
+		"DROP USER u":                                                      false,
+		"SHOW TABLES":                                                      false,
+		"GRANT SELECT ON db.t TO u":                                        false,
+	} {
+		got, err := CommandClassIsAmbiguous(e, command(text))
+		if err != nil || got != want {
+			t.Errorf("CommandClassIsAmbiguous(%q) = %v, %v; want %v", text, got, err, want)
+		}
+	}
+	if got, err := CommandClassIsAmbiguous(e, AST(`{"select":{}}`)); err != nil || got {
+		t.Errorf("a statement that is not a command: %v, %v", got, err)
+	}
+}
+
+// Heredoc detection indexes the statement's `$tag$` spellings once, so a
+// statement full of unclosed, distinct tags costs one pass, not one search of
+// the rest of the statement per tag. The bound is on the bytes the index
+// visits, and the index must agree with a search of the rest of the text.
+func TestDollarTagsAreIndexedOnce(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("ALTER TABLE db1.t UPDATE x = 1 WHERE ")
+	for i := 0; i < 8000; i++ {
+		fmt.Fprintf(&b, "$a%d$ ", i)
+	}
+	sql := b.String()
+	var d dollarTags
+	for i := 0; i < len(sql); i++ {
+		if sql[i] == '$' && d.end(sql, i) != i {
+			t.Fatalf("offset %d: an unclosed tag opened a heredoc", i)
+		}
+	}
+	if d.steps > 2*len(sql) {
+		t.Errorf("indexing %d bytes visited %d, want at most %d", len(sql), d.steps, 2*len(sql))
+	}
+	if got := classifyWriteCommand(sql); got != CmdAlterUpdate {
+		t.Errorf("classifyWriteCommand = %q, want %q", got, CmdAlterUpdate)
+	}
+
+	// The reference: the first occurrence of the same tag after the opening one.
+	naive := func(sql string, start int) int {
+		j := start + 1
+		for j < len(sql) && sql[j] != '$' && isOpaqueSQLWordPart(sql[j]) {
+			j++
+		}
+		if j >= len(sql) || sql[j] != '$' {
+			return start
+		}
+		tag := sql[start : j+1]
+		at := strings.Index(sql[j+1:], tag)
+		if at < 0 {
+			return start
+		}
+		return j + 1 + at + len(tag)
+	}
+	for _, sql := range []string{
+		"", "$", "$$", "$$$", "$$$$", "$$ x $$", "$a$ x $a$", "$a$ x $b$ y $a$ z $b$", "$a$b$ x $a$b$", "$a$a$",
+		"a$$ x $$ y $$", "$a $a$ x $a$", "$1$ $1$ $1$", "$_$$_$", "$a$$a$$a$", "x $é$ y $é$", "$a$ $$ $a$ $$",
+	} {
+		var d dollarTags
+		for i := 0; i < len(sql); i++ {
+			if sql[i] != '$' {
+				continue
+			}
+			if got, want := d.end(sql, i), naive(sql, i); got != want {
+				t.Errorf("%q at %d: end = %d, want %d", sql, i, got, want)
+			}
+		}
 	}
 }

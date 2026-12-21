@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"math/big"
 	"sort"
@@ -23,6 +24,9 @@ type SnapshotOptions struct {
 	Catalog     []SnapshotTable
 	Materialize bool
 	Random      []uint64
+	// Context, when set, stops the analysis once it is done: every query
+	// node checks it, and a cancelled analysis is an error.
+	Context context.Context
 }
 type SnapshotError struct{ Kind, Message string }
 
@@ -185,10 +189,29 @@ func mergeSnapshot(q *snapshotQuery, r *snapshotQuery) {
 	for id := range r.bases {
 		q.bases[id] = true
 	}
-	q.nodes = append(q.nodes, r.nodes...)
+	q.nodes = appendSnapshotNodes(q.nodes, r.nodes)
 	for d := range r.used {
 		q.used[d] = true
 	}
+}
+
+// appendSnapshotNodes appends to dst the bound relations of src it does not
+// hold yet. A CTE's relations are shared by every reference to it, so a query
+// that reads one CTE twice (`SELECT a FROM c UNION ALL SELECT a FROM c`) must
+// not hold them twice: a chain of such CTEs would double the list at every
+// link.
+func appendSnapshotNodes(dst, src []*snapshotBoundRelation) []*snapshotBoundRelation {
+	seen := make(map[*snapshotBoundRelation]bool, len(dst)+len(src))
+	for _, n := range dst {
+		seen[n] = true
+	}
+	for _, n := range src {
+		if !seen[n] {
+			seen[n] = true
+			dst = append(dst, n)
+		}
+	}
+	return dst
 }
 
 type SnapshotPlan struct {
@@ -562,6 +585,9 @@ func (a *snapshotAnalyzer) with(raw any, outer snapshotScope) (snapshotScope, er
 	return scope, nil
 }
 func (a *snapshotAnalyzer) query(n snapshotObject, outer snapshotScope) (*snapshotQuery, error) {
+	if ctx := a.opts.Context; ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if len(n) != 1 {
 		return nil, snapshotSyntax
 	}
@@ -657,7 +683,7 @@ func (a *snapshotAnalyzer) query(n snapshotObject, outer snapshotScope) (*snapsh
 		for id := range r.bases {
 			q.bases[id] = true
 		}
-		q.nodes = append(q.nodes, r.nodes...)
+		q.nodes = appendSnapshotNodes(q.nodes, r.nodes)
 		for d := range r.used {
 			q.used[d] = true
 		}

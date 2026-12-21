@@ -52,7 +52,15 @@ jobs:
       (github.event_name != 'pull_request' || github.event.action != 'closed') &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64]
+    # A bot/polyglot-* branch is opened by update-polyglot.yml with upstream
+    # code nobody has reviewed yet, and this job compiles it. Such a PR runs
+    # on an ephemeral GitHub-hosted runner (the cache volume is then a fresh,
+    # throwaway one), so the code reaches the self-hosted runners and their
+    # shared cache only after a maintainer has merged it.
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' &&
+      startsWith(github.event.pull_request.head.ref, 'bot/polyglot-') &&
+      '["ubuntu-latest"]' || '["self-hosted", "linux", "x64"]') }}
     timeout-minutes: 45
     container:
       image: rust:1-bookworm
