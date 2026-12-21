@@ -100,3 +100,30 @@ func TestSnapshotRefusesStatementNotParsedInFull(t *testing.T) {
 		})
 	}
 }
+
+// Polyglot skips semicolons ahead of a statement; every scanner that reads
+// the statement's head would read the semicolon instead, so the statement is
+// refused. A trailing terminator is still accepted.
+func TestCheckParsedInFullRefusesALeadingSemicolon(t *testing.T) {
+	e := newTestEngine(t)
+	for sql, refused := range map[string]bool{
+		"; SELECT 1":                           true,
+		";; SELECT 1":                          true,
+		" /* c */ ; SHOW TABLES":               true,
+		";\nRENAME TABLE a TO b":               true,
+		"; ALTER TABLE t UPDATE a = 1 WHERE 1": true,
+		"SELECT 1;":                            false,
+		"SELECT 1 ;;":                          false,
+		"/* ; */ SELECT ';'":                   false,
+		"SHOW TABLES;":                         false,
+	} {
+		ast, err := e.ParseOne(sql)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		err = CheckParsedInFull(e, sql, ast)
+		if refused != errors.Is(err, ErrNotParsedInFull) {
+			t.Errorf("CheckParsedInFull(%q) = %v, want refused=%v", sql, err, refused)
+		}
+	}
+}

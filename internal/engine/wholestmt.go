@@ -46,6 +46,12 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	if err != nil {
 		return err
 	}
+	// Polyglot skips semicolons ahead of the statement, while every scanner
+	// that reads the statement's first tokens (the write classifier, the SHOW
+	// / USE / SYSTEM head checks) would read the semicolon as its head.
+	if len(toks) > 0 && toks[0].TokenType == "SEMICOLON" {
+		return fmt.Errorf("%w: a semicolon precedes the statement", ErrNotParsedInFull)
+	}
 	if insertHasFormatClause(ast) {
 		for i := len(toks) - 1; i >= 0; i-- {
 			if toks[i].TokenType == "FORMAT" && i+1 < len(toks) {
