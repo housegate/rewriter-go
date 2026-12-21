@@ -900,6 +900,32 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			}
 		}
 	}
+	// An item of a shape the rule does not read — a dotted custom setting, a
+	// map, a DEFAULT — does not hide the bare name after it.
+	for _, name := range []string{b, "s3_allow_server_credentials_in_user_queries", "enable_streaming_queries",
+		"allow_experimental_kusto_dialect", "enable_global_with_statement", "legacy_column_name_of_tuple_literal",
+		"analyzer_compatibility_allow_cte_redefinition", "dynamic_disk_allow_from_env"} {
+		for _, sql := range []string{
+			"SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
+			"SELECT a FROM Transfer SETTINGS SQL_a.b.c = 1, max_threads = DEFAULT, " + name,
+			"SET SQL_a.b = 1, " + name,
+			"INSERT INTO Transfer SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
+			"INSERT INTO Transfer (a) SETTINGS SQL_a.b = 1, " + name + " VALUES (1)",
+			"INSERT INTO Transfer SETTINGS SQL_a.b = 1, " + name + " FORMAT CSV\n1",
+			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
+			"EXPLAIN SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
+			"DESCRIBE TABLE Transfer SETTINGS SQL_a.b = 1, " + name,
+			"RENAME TABLE Transfer TO Transfer2 SETTINGS SQL_a.b = 1, " + name,
+			"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS SQL_a.b = 1, " + name,
+			"SELECT a FROM Transfer SETTINGS http_response_headers = {'a': 'b'}, " + name,
+		} {
+			for _, req := range []*pb.RewriteSQLRequest{bare(sql), sentioRequest(sql, true)} {
+				if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
+					t.Errorf("%q (%d options): got Success %q, want a refusal", sql, len(req.GetOptions()), resp.GetSqlAfterRewrite())
+				}
+			}
+		}
+	}
 	// The SETTINGS keyword of a profile statement, and a column or alias
 	// named settings, open no list.
 	for _, sql := range []string{
@@ -913,6 +939,10 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT settings.format FROM Transfer AS settings",
 		"SELECT 1 AS show SETTINGS max_threads = 1",
 		"SELECT format, database FROM Transfer SETTINGS max_threads = 1, max_block_size = 2",
+		"SELECT a, b FROM Transfer SETTINGS max_threads = 1, max_block_size = 2",
+		"SELECT a FROM Transfer SETTINGS SQL_a.b = 1, max_threads = 1",
+		"SELECT a FROM Transfer SETTINGS http_response_headers = {'t': 'enable_streaming_queries'}",
+		"SELECT settings, enable_streaming_queries FROM Transfer",
 		// Ordinary words that are also names of refused, non-Bool settings.
 		"SELECT settings, count() FROM Transfer GROUP BY settings ORDER BY settings",
 		"SELECT settings FROM sentio_proc_1.settings profile",

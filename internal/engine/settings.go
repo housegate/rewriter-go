@@ -310,10 +310,14 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 
 // settingsKeywordOpensAList reports whether the SETTINGS keyword toks[i]
 // opens a settings list. It does not in `SHOW [CHANGED] SETTINGS …`, anchored
-// at the statement's head (showSettingsKeyword), and in the `SETTINGS PROFILE
-// | PROFILES` of a CREATE / ALTER / DROP / SHOW / MOVE statement, where the
-// keyword names an object kind. A column or alias spelled like one of those
-// verbs in front of a real SETTINGS clause exempts nothing.
+// at the statement's head (showSettingsKeyword), and where it is directly
+// followed by PROFILE | PROFILES in a statement that starts with CREATE /
+// ALTER / DROP / SHOW / MOVE: there the keyword names an object kind. The
+// second test is not anchored to the statement's header; a `SETTINGS PROFILE`
+// further on in such a statement is exempt too, which the server's profile
+// grammar makes harmless today (measured: it rejects a bare name there with
+// a syntax error). A column or alias spelled like one of those verbs in
+// front of a real SETTINGS clause exempts nothing.
 func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 	if showSettingsKeyword(toks, i) {
 		return false
@@ -333,61 +337,63 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 }
 
 // valuelessRefusedSetting reports a refused setting written without a value
-// in the settings list that toks start: ClickHouse 26.8 reads a bare setting
-// name in SET / SETTINGS as `= true`, in every position that takes a list
-// (measured: a query, a subquery, each arm of a set operation, an INSERT
-// header, a CREATE TABLE, SET; 25.8 accepts it nowhere). A name is one where
-// the list expects it: at its start or after a comma, outside every bracket.
-// The walk stops where the text stops being a list — at the keyword or
-// bracket that ends it, and at a value-less word that is not followed by a
-// comma, which is what follows a column or alias named settings.
+// in the settings list that toks start: ClickHouse 26.8 reads a bare Bool
+// setting name in SET / SETTINGS as `= true`, in every position that takes a
+// list (measured: a query, a subquery, each arm of a set operation, an INSERT
+// header, a CREATE TABLE, SET; 25.8 accepts it nowhere).
 //
-// Only a Bool setting can be written that way: for every refused setting of
-// another type the server answers "cannot be set without a value"
-// (valuelessSettingRejected). Those names include ordinary words — order,
-// sort, select, filter, format, database, profile — which follow a column,
-// alias or table named settings in ordinary queries (`GROUP BY settings ORDER
-// BY …`, `FROM db.settings profile`), so they are never reported here; only
-// their `name =` form is.
+// The rule does not read the list's items. A refused name is reported
+// whenever it stands in item position — first in the list, or directly after
+// a comma at the list's own bracket depth — and is not followed by `=`,
+// whatever the other items look like: a dotted custom name (`SQL_a.b = 1`), a
+// map, a heredoc or a DEFAULT value in front of it changes nothing. The list
+// ends structurally: at the keyword that ends the clause (settingsListEnd),
+// at a bracket that closes below the list's depth, at a semicolon or at the
+// end of the text. A comma right after the keyword is no list at all, which
+// is what follows a column named settings in a select list.
+//
+// Only the refused names the server accepts bare are reported
+// (valuelessSettingRejected excludes the others). Those excluded names
+// include ordinary words — order, sort, select, filter, format, database,
+// profile — which follow a column, alias or table named settings in ordinary
+// queries (`GROUP BY settings ORDER BY …`, `FROM db.settings profile`); they
+// are refused in their `name =` form only.
 func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
-	depth, expectName, valueless := 0, true, false
+	if len(toks) > 0 && toks[0].TokenType == "COMMA" {
+		return "", false
+	}
+	depth, item := 0, true
 	for i, tok := range toks {
 		switch {
 		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
-			if expectName || valueless {
-				return "", false
-			}
 			depth++
+			item = false
 		case isClosingBracket(tok.TokenType):
 			if depth--; depth < 0 {
 				return "", false
 			}
 		case depth != 0:
 		case tok.TokenType == "COMMA":
-			if expectName {
-				return "", false
-			}
-			expectName, valueless = true, false
+			item = true
 		case tok.TokenType == "SEMICOLON" || settingsListEnd(tok):
 			return "", false
-		case expectName:
+		case item:
+			item = false
 			assigned := i+1 < len(toks) && toks[i+1].TokenType == "EQ"
 			if !assigned && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
 				return tok.Text, true
 			}
-			expectName, valueless = false, !assigned
-		case valueless:
-			return "", false
 		}
 	}
 	return "", false
 }
 
 // valuelessSettingRejected lists the refused settings ClickHouse 26.8.37.168
-// was measured to reject when written without a value, because they are not
-// Bool settings (or, for profile, not settings a query can name bare). Every
-// other refused name, the prefix and suffix families included, is taken to be
-// settable that way.
+// was measured to reject when written without a value: the ones that are not
+// Bool settings ("has type …, so it cannot be set without a value"), and
+// profile, which a query cannot name at all ("Unknown setting 'profile'").
+// Every other refused name, the prefix and suffix families included, is
+// taken to be settable that way.
 var valuelessSettingRejected = map[string]bool{
 	"additional_table_filters": true, "additional_result_filter": true, "parallel_replicas_custom_key": true,
 	"dialect": true, "polyglot_dialect": true, "compatibility": true, "implicit_table_at_top_level": true,

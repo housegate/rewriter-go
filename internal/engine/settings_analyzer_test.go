@@ -70,6 +70,31 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		"CREATE TABLE t (v Bool) ENGINE = MergeTree ORDER BY v SETTINGS index_granularity = 8192 AS (SELECT a FROM o) SETTINGS " + b: b,
 		"CREATE SETTINGS PROFILE p SETTINGS " + b:                                                                                    b,
 		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1, " + b:                                                                   b,
+		// Items the walk does not read do not end it: every shape the server
+		// was measured to accept in front of a bare name.
+		"SELECT a FROM t SETTINGS SQL_a.b = 1, " + b:                                  b,
+		"SELECT a FROM t SETTINGS SQL_a.b.c = 1, " + b:                                b,
+		"SELECT a FROM t SETTINGS SQL_a.`b` = 1, " + b:                                b,
+		"SELECT a FROM t SETTINGS `SQL_a`.b = 1, " + b:                                b,
+		"SELECT a FROM t SETTINGS http_response_headers = {'a': 'b'}, " + b:           b,
+		"SELECT a FROM t SETTINGS max_threads = DEFAULT, " + b:                        b,
+		"SELECT a FROM t SETTINGS max_threads = 0x2, " + b:                            b,
+		"SELECT a FROM t SETTINGS log_comment = $$hi$$, " + b:                         b,
+		"SELECT a FROM t SETTINGS max_threads = -1, " + b:                             b,
+		"SELECT a FROM t SETTINGS x = f(1, 2), y = [1, 2], " + b:                      b,
+		"SELECT a FROM t SETTINGS " + b + ", SQL_a.b = 1":                             b,
+		"SELECT a FROM t SETTINGS SQL_a.b = 1, max_threads = 1, " + b + " FORMAT CSV": b,
+		"SET SQL_a.b = 1, " + b:                                                       "",
+		"INSERT INTO t (a) SETTINGS SQL_a.b = 1, " + b + " VALUES (1)":                b,
+		"INSERT INTO t SETTINGS SQL_a.b = 1, " + b + " FORMAT CSV\n1":                 b,
+		"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + b:            b,
+		"ALTER TABLE t DELETE WHERE a = 1 SETTINGS SQL_a.b = 1, " + b:                 b,
+		// A name inside a value's brackets is not in item position.
+		"SELECT a FROM t SETTINGS http_response_headers = {'t': 'enable_streaming_queries'}": "",
+		"SELECT a FROM t SETTINGS x = f(1, enable_streaming_queries)":                        "",
+		"SELECT a FROM t SETTINGS SQL_a.b = 1, max_threads = 1":                              "",
+		"SELECT a, b FROM t SETTINGS max_threads = 1, max_block_size = 2":                    "",
+		"SELECT settings, enable_streaming_queries FROM t":                                   "",
 		// A refused setting that is not a Bool one cannot be written without
 		// a value, so the ordinary words among those names are not reported
 		// after a column, alias or table named settings.

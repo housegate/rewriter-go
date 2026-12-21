@@ -530,6 +530,12 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"SELECT a FROM (SELECT a FROM db1.o SETTINGS max_threads = 1) SETTINGS " + s3,
 			"SELECT a FROM db1.o SETTINGS max_threads = 1 UNION ALL SELECT a FROM db1.o SETTINGS " + s3,
 			"SELECT 1 AS settings FROM db1.o SETTINGS " + s3,
+			// A dotted custom setting in front does not hide it.
+			"CREATE TABLE db1.n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + s3,
+			"CREATE TABLE db1.n (a UInt8) ENGINE = TinyLog SETTINGS SQL_a.b = 1, " + s3,
+			"CREATE TABLE db1.n (a UInt8) ENGINE = StripeLog SETTINGS SQL_a.b.c = 1, " + s3,
+			"CREATE TABLE db1.n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + s3 + " AS (SELECT a FROM db1.o)",
+			"SELECT a FROM db1.o SETTINGS SQL_a.b = 1, " + s3,
 		} {
 			resp, err := doRewrite(e, sql, tablerefOpts(si))
 			if err != nil || resp.GetCode() == pb.RewriteCode_Success {
