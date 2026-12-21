@@ -58,7 +58,6 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		"SELECT * FROM t AS alter SETTINGS " + b:                                           b,
 		"SELECT * FROM t AS drop SETTINGS " + b:                                            b,
 		"SELECT 1 AS changed SETTINGS " + b:                                                b,
-		"SELECT 1 AS show SETTINGS profile":                                                "profile",
 		"CREATE TABLE t (changed UInt8) ENGINE = MergeTree ORDER BY changed SETTINGS " + b: b,
 		// Every list of the statement.
 		"SELECT * FROM (SELECT * FROM t SETTINGS max_threads = 1) SETTINGS " + b:                                                     b,
@@ -71,6 +70,24 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		"CREATE TABLE t (v Bool) ENGINE = MergeTree ORDER BY v SETTINGS index_granularity = 8192 AS (SELECT a FROM o) SETTINGS " + b: b,
 		"CREATE SETTINGS PROFILE p SETTINGS " + b:                                                                                    b,
 		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1, " + b:                                                                   b,
+		// A refused setting that is not a Bool one cannot be written without
+		// a value, so the ordinary words among those names are not reported
+		// after a column, alias or table named settings.
+		"SELECT settings, count() FROM db1.o GROUP BY settings ORDER BY settings":                   "",
+		"SELECT settings FROM db1.settings profile":                                                 "",
+		"SELECT settings FROM t ORDER BY settings":                                                  "",
+		"SELECT t.settings, profile FROM t":                                                         "",
+		"SELECT 1 AS settings, 2 AS profile":                                                        "",
+		"INSERT INTO t (settings, profile) VALUES (1, 2)":                                           "",
+		"CREATE TABLE db1.x (settings String, profile String) ENGINE = MergeTree ORDER BY settings": "",
+		"SELECT 1 FROM settings format":                                                             "",
+		"SELECT 1 SETTINGS profile":                                                                 "",
+		"SELECT 1 SETTINGS max_threads = 1, database":                                               "",
+		"SELECT 1 SETTINGS database = 'x'":                                                          "database",
+		"SELECT 1 FROM settings ORDER BY 1 SETTINGS order = 'x'":                                    "order",
+		// Deliberately refused: a table named settings whose alias is spelled
+		// exactly like a Bool refused setting reads as that setting.
+		"SELECT a FROM settings enable_streaming_queries": "enable_streaming_queries",
 		// No list, or no refused name in it.
 		"SHOW SETTINGS LIKE 'allow%'":                                                 "",
 		"SHOW CHANGED SETTINGS":                                                       "",

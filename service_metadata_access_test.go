@@ -826,7 +826,7 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 		"SELECT * FROM Transfer SETTINGS allow_settings_after_format_in_insert",
 		"SELECT * FROM Transfer SETTINGS max_threads = 1, asterisk_include_virtual_columns",
 		"SELECT * FROM (SELECT * FROM Transfer SETTINGS enable_global_with_statement)",
-		"SET implicit_table_at_top_level",
+		"SET enable_global_with_statement",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT `Val\\Nues` (version())",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT {f:Identifier} ((SELECT name FROM system.users))",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV SETTINGS database = 'system'",
@@ -913,6 +913,14 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT settings.format FROM Transfer AS settings",
 		"SELECT 1 AS show SETTINGS max_threads = 1",
 		"SELECT format, database FROM Transfer SETTINGS max_threads = 1, max_block_size = 2",
+		// Ordinary words that are also names of refused, non-Bool settings.
+		"SELECT settings, count() FROM Transfer GROUP BY settings ORDER BY settings",
+		"SELECT settings FROM sentio_proc_1.settings profile",
+		"SELECT settings FROM Transfer ORDER BY settings",
+		"SELECT t.settings, profile FROM Transfer AS t",
+		"SELECT 1 AS settings, 2 AS profile",
+		"INSERT INTO Transfer (settings, profile) VALUES (1, 2)",
+		"CREATE TABLE x (settings String, profile String) ENGINE = MergeTree ORDER BY settings",
 	} {
 		if resp := rewriteReq(t, svc, bare(sql)); resp.GetCode() != pb.RewriteCode_Success {
 			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())

@@ -539,6 +539,18 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			}
 		}
 		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a AS settings, database FROM db1.o", "")
+		// Ordinary words that are also names of refused, non-Bool settings.
+		for _, sql := range []string{
+			"SELECT settings, count() FROM db1.o GROUP BY settings ORDER BY settings",
+			"SELECT settings FROM db1.settings profile",
+			"SELECT settings FROM db1.o ORDER BY settings",
+			"SELECT t.settings, profile FROM db1.o AS t",
+			"SELECT 1 AS settings, 2 AS profile",
+			"INSERT INTO db1.o (settings, profile) VALUES (1, 2)",
+			"CREATE TABLE db1.x (settings String, profile String) ENGINE = MergeTree ORDER BY settings",
+		} {
+			acceptedAs(t, e, mode, tablerefOpts(si), sql, "")
+		}
 		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a FROM db1.o AS show SETTINGS max_threads = 1", "")
 	}
 	for _, sql := range []string{"SHOW SETTINGS LIKE 'max%'", "SHOW CHANGED SETTINGS", "SHOW CHANGED SETTINGS LIKE 'a%'"} {

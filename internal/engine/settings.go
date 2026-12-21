@@ -341,6 +341,14 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 // The walk stops where the text stops being a list — at the keyword or
 // bracket that ends it, and at a value-less word that is not followed by a
 // comma, which is what follows a column or alias named settings.
+//
+// Only a Bool setting can be written that way: for every refused setting of
+// another type the server answers "cannot be set without a value"
+// (valuelessSettingRejected). Those names include ordinary words — order,
+// sort, select, filter, format, database, profile — which follow a column,
+// alias or table named settings in ordinary queries (`GROUP BY settings ORDER
+// BY …`, `FROM db.settings profile`), so they are never reported here; only
+// their `name =` form is.
 func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
 	depth, expectName, valueless := 0, true, false
 	for i, tok := range toks {
@@ -364,7 +372,7 @@ func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
 			return "", false
 		case expectName:
 			assigned := i+1 < len(toks) && toks[i+1].TokenType == "EQ"
-			if !assigned && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) {
+			if !assigned && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
 				return tok.Text, true
 			}
 			expectName, valueless = false, !assigned
@@ -373,6 +381,21 @@ func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
 		}
 	}
 	return "", false
+}
+
+// valuelessSettingRejected lists the refused settings ClickHouse 26.8.37.168
+// was measured to reject when written without a value, because they are not
+// Bool settings (or, for profile, not settings a query can name bare). Every
+// other refused name, the prefix and suffix families included, is taken to be
+// settable that way.
+var valuelessSettingRejected = map[string]bool{
+	"additional_table_filters": true, "additional_result_filter": true, "parallel_replicas_custom_key": true,
+	"dialect": true, "polyglot_dialect": true, "compatibility": true, "implicit_table_at_top_level": true,
+	"promql_table": true, "promql_database": true, "profile": true,
+	"select": true, "filter": true, "order": true, "sort": true, "database": true,
+	"format": true, "input_format": true, "output_format": true, "default_format": true,
+	"url_base": true, "s3_base": true,
+	"ai_function_text_default_credentials": true, "ai_function_embedding_default_credentials": true,
 }
 
 // refusedSettingAssigned reports the first refused setting assigned (`name =`)
