@@ -277,6 +277,12 @@ func TestTableRef_ShowColumnsTargetThatIsNotANameIsRefused(t *testing.T) {
 			"SHOW INDEXES FROM db2.'t'",
 			"SHOW INDICES FROM 't'",
 			"SHOW KEYS FROM o IN 'db2'",
+			// No table clause at all.
+			"SHOW COLUMNS",
+			"SHOW COLUMNS LIKE 'a%'",
+			"SHOW FULL FIELDS WHERE 1",
+			"SHOW INDEX",
+			"SHOW KEYS LIMIT 1",
 		} {
 			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
 		}
