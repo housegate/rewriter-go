@@ -610,3 +610,44 @@ func TestOpaqueProjectionExemptionIsForProjectionDefinitionsOnly(t *testing.T) {
 		}
 	}
 }
+
+// A query in opaque text does not need a SELECT keyword: `(FROM t …)` is one
+// (ClickHouse 26.4 and later), a set operation continues one, and WITH starts
+// one unless it is FREEZE's own `WITH NAME '<string>'` clause.
+func TestOpaqueTextRefusesSelectLessQueries(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"DELETE WHERE a = (FROM db1.x LIMIT 1)":                                 true,
+		"DELETE WHERE a = (FROM x)":                                             true,
+		"DELETE WHERE a = toString((from\n/* c */ `db2.x` WHERE 1))":            true,
+		"MODIFY COLUMN s String DEFAULT toString((FROM x LIMIT 1))":             true,
+		"MODIFY TTL d + toIntervalDay((FROM x LIMIT 1))":                        true,
+		"ADD PROJECTION p (SELECT a ORDER BY (FROM x LIMIT 1))":                 true,
+		"DELETE WHERE a = (TABLE x UNION ALL FROM y)":                           true,
+		"DELETE WHERE a = 1 UNION ALL FROM y":                                   true,
+		"DELETE WHERE a = 1 UNION DISTINCT FROM y":                              true,
+		"DELETE WHERE a = 1 INTERSECT FROM y":                                   true,
+		"DELETE WHERE a = 1 except from y":                                      true,
+		"DELETE WHERE a = 1 UNION ALL (FROM y)":                                 true,
+		"MODIFY COLUMN s String DEFAULT toString((WITH name AS x TABLE y))":     true,
+		"MODIFY COLUMN s String DEFAULT toString((WITH NAME 'x' AS y TABLE z))": true,
+		"UPDATE s = (WITH `name` AS x TABLE y) WHERE 1":                         true,
+		"FREEZE WITH NAME x":                                                    true,
+		"FREEZE WITH `NAME` 'x'":                                                true,
+		"FREEZE WITH NAME 'x'":                                                  false,
+		"FREEZE PARTITION tuple() WITH NAME 'x'":                                false,
+		"DELETE WHERE 1, FREEZE WITH NAME 'x'":                                  false,
+		"DELETE WHERE a IS DISTINCT FROM 1":                                     false,
+		"DELETE WHERE a IS NOT DISTINCT FROM b":                                 false,
+		"DELETE WHERE substring(s FROM 2) = 'x'":                                false,
+		"DELETE WHERE trim(BOTH ' ' FROM s) = 'x'":                              false,
+		"DELETE WHERE extract(YEAR FROM d) = 2020":                              false,
+		"DELETE WHERE `from` = 1 AND (`from`) = 2":                              false,
+		"DELETE WHERE `union` = 1 AND \"except\" = 2":                           false,
+		"MODIFY COMMENT '(from x) union all from y'":                            false,
+	} {
+		if got := OpaqueTextIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}

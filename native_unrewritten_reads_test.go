@@ -80,6 +80,48 @@ func TestTableRef_ProjectionExemptionCannotCarryAnotherTablesRead(t *testing.T) 
 	}
 }
 
+// Opaque ALTER text holds a read in more shapes than a SELECT keyword: the
+// SELECT-less `(FROM t …)` subquery, a set operation whose operand is one, and
+// a WITH whose first name is spelled `name`. Only FREEZE's own `WITH NAME
+// '<string>'` clause is not a query.
+func TestTableRef_OpaqueTextQueriesWithoutASelectKeyword(t *testing.T) {
+	e := newEngine(t)
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"ALTER TABLE db1.o UPDATE s = toString((FROM system.databases LIMIT 1)) WHERE 1",
+			"ALTER TABLE db1.o UPDATE s = toString((FROM `db2.secrets` LIMIT 1)) WHERE 1",
+			"ALTER TABLE db1.o UPDATE s = toString((\n/* c */ from\t`db2.secrets` WHERE 1 LIMIT 1)) WHERE 1",
+			"ALTER TABLE db1.o UPDATE s = toString(((FROM `db2.secrets` LIMIT 1))) WHERE 1",
+			"ALTER TABLE db1.o MODIFY COLUMN s String DEFAULT toString((FROM `db2.secrets` LIMIT 1))",
+			"ALTER TABLE db1.o DELETE WHERE a = (FROM `db2.secrets` LIMIT 1)",
+			"ALTER TABLE db1.o DELETE WHERE a = (TABLE db1.o UNION ALL FROM `db2.secrets`)",
+			"ALTER TABLE db1.o MODIFY TTL d + toIntervalDay((FROM `db2.secrets` LIMIT 1))",
+			"ALTER TABLE db1.o ADD PROJECTION p (SELECT a ORDER BY (FROM `db2.secrets` LIMIT 1))",
+			"SHOW COLUMNS FROM db1.o WHERE name = (FROM `db2.secrets` LIMIT 1)",
+			"ALTER TABLE db1.o MODIFY COLUMN s String DEFAULT toString((WITH name AS x TABLE `db2.secrets` LIMIT 1))",
+			"ALTER TABLE db1.o MODIFY COLUMN s String DEFAULT toString((WITH NAME AS x TABLE `db2.secrets` LIMIT 1))",
+			"ALTER TABLE db1.o UPDATE s = toString((WITH name AS x TABLE system.databases LIMIT 1)) WHERE 1",
+			"ALTER TABLE db1.o UPDATE s = toString((WITH `name` AS x TABLE system.databases LIMIT 1)) WHERE 1",
+			"ALTER TABLE db1.o MODIFY COLUMN s String DEFAULT toString((WITH NAME 'x' AS y TABLE `db2.secrets` LIMIT 1))",
+			"ALTER TABLE db1.o FREEZE WITH `NAME` 'x'",
+		} {
+			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+		}
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o FREEZE WITH NAME 'x'", "")
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o FREEZE PARTITION 1 WITH NAME 'x'", "")
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o DELETE WHERE a IS DISTINCT FROM 1", "")
+	}
+	// FROM inside a function's own syntax is not a subquery.
+	for _, sql := range []string{
+		"ALTER TABLE db1.o DELETE WHERE substring(s FROM 2) = 'x'",
+		"ALTER TABLE db1.o DELETE WHERE trim(BOTH ' ' FROM s) = 'x'",
+		"ALTER TABLE db1.o DELETE WHERE extract(YEAR FROM d) = 2020",
+	} {
+		acceptedAs(t, e, "dynamic", tablerefOpts(false), sql, "")
+	}
+}
+
 // A WITH clause ahead of INSERT or CREATE TABLE is outside the embedded body
 // the SELECT pipeline rewrites, so its queries would be forwarded as written
 // while the body (or a VALUES row) reads their result. Refused in every

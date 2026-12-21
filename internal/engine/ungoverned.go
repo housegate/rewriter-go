@@ -427,7 +427,8 @@ func OpaqueTextDatabases(e Engine, text string) (dbs []string, ok bool) {
 
 // OpaqueTextIsUngoverned reports whether an opaque ALTER text carries a read
 // the rewriter cannot govern (spec 2026-09-26 R2), so the caller must refuse
-// the statement: a subquery (a SELECT or WITH keyword), an IN-family
+// the statement: a subquery (a SELECT or WITH keyword, a set operation, or
+// a parenthesised EXPLAIN / TABLE / FROM query), an IN-family
 // occurrence whose operand region is not literal-only (OpaqueInRefusedAt), an
 // Identifier parameter anywhere, or one of the
 // cross-table partition actions (FETCH PARTITION|PART, ATTACH / REPLACE
@@ -471,7 +472,14 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 			}
 			continue
 		}
+		depth := 0
 		for i, tok := range segment {
+			switch tok.TokenType {
+			case "L_PAREN", "L_BRACKET":
+				depth++
+			case "R_PAREN", "R_BRACKET":
+				depth--
+			}
 			if OpaqueInRefusedAt(segment, i) {
 				return true
 			}
@@ -479,11 +487,19 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 				continue
 			}
 			switch strings.ToUpper(tok.Text) {
-			case "SELECT":
+			case "SELECT", "UNION", "INTERSECT", "EXCEPT":
+				// A set operation continues a query, whatever its operands
+				// are (`… UNION ALL FROM db.t`).
 				return true
 			case "WITH":
-				if i+1 < len(segment) && strings.EqualFold(segment[i+1].Text, "NAME") {
-					continue // ALTER … FREEZE WITH NAME 'x'
+				// ALTER … FREEZE WITH NAME 'x': the clause keyword of the
+				// action itself, then the unquoted word NAME and a string.
+				// Anywhere else — inside brackets, or before a name that is
+				// only spelled `name` (`(WITH name AS x TABLE db.t)`) — WITH
+				// starts a query.
+				if depth == 0 && i+2 < len(segment) && opaqueKeyword(segment[i+1]) &&
+					strings.EqualFold(segment[i+1].Text, "NAME") && segment[i+2].TokenType == "STRING" {
+					continue
 				}
 				return true
 			}
@@ -500,12 +516,13 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 // wherever a subquery is accepted and executes as viewExplain(…) (`EXPLAIN
 // AST <statement>` need not carry a SELECT; fix round 1), or by a TABLE query
 // (opaqueTableQueryAt), ClickHouse's `(TABLE [db.]name)` that reads the whole
-// table (F-47cde5eb25, X-b5a3ae44e1).
+// table (F-47cde5eb25, X-b5a3ae44e1), or by an unquoted FROM, the SELECT-less
+// `(FROM t [WHERE …] [LIMIT …])` subquery of ClickHouse 26.4 and later.
 func opaqueParenQueryAt(toks []rawToken, i int) bool {
 	if i == 0 || toks[i-1].TokenType != "L_PAREN" || !opaqueKeyword(toks[i]) {
 		return false
 	}
-	if strings.EqualFold(toks[i].Text, "EXPLAIN") {
+	if strings.EqualFold(toks[i].Text, "EXPLAIN") || strings.EqualFold(toks[i].Text, "FROM") {
 		return true
 	}
 	return opaqueTableQueryAt(toks, i)
