@@ -191,7 +191,9 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"SELECT * FROM remote('evil:9000', default.t)",
 		"SELECT * FROM merge('sentio_proc_1', '^event_')",
 		"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'p')",
-		"SELECT * FROM jdbc('datasource', 'orders')",
+		"SELECT * FROM jdbc('datasource', 'shop', 'orders')",
+		"SELECT * FROM odbc('DSN=x', 'shop', 'orders')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p', 'a Int64')",
 		"SELECT dictGet('sentio_proc_1.d', 'a', 1)",
 		"SELECT dictGet('d', 'a', 1)",
 		"SELECT hasColumnInTable('sentio_proc_1', 't', 'c')",
@@ -200,6 +202,16 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"SELECT 'system.tables', 'version()' FROM Transfer",
 		"SELECT * FROM system_backup.t",
 		"SELECT toDecimal256(value, 18) FROM Transfer WHERE `from` IN ('a', 'b')",
+		// A string or an upper-case name that only spells the virtual column,
+		// and braces that are not an Identifier parameter.
+		"SELECT '_database', `_DATABASE`, '{f:Identifier}' FROM Transfer",
+		"SELECT {n:UInt8}, map('a', 1) FROM Transfer",
+		// Statements whose text no structured walk reads, without a reader call.
+		"EXPLAIN SELECT * FROM Transfer",
+		"DESCRIBE TABLE Transfer",
+		"ALTER TABLE Transfer UPDATE x = 1 WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE x IN (1, 2)",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM Transfer",
 	}
 	for _, sql := range accepted {
 		resp := rewriteReq(t, svc, sentioRequest(sql, true))
@@ -275,4 +287,76 @@ func TestStaticMetadataAccess_AppliesInDynamicModeToo(t *testing.T) {
 		Options:              dynOpts(map[string]string{"tenant1": "physical_db"}, nil),
 	}
 	expectMetadataRefused(t, svc, req)
+}
+
+// The gaps closed here are forms the structured checks did not read: an
+// Identifier parameter (its value is not in the request), the `_database`
+// virtual column, a CREATE TABLE … EMPTY AS SELECT body, a reader call in
+// text the engine keeps opaque, and the short external-connector forms.
+func TestStaticMetadataAccess_FormsOutsideTheStructuredWalkAreRefused(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// Identifier query parameters, in any position.
+		"SELECT * FROM {db:Identifier}.{t:Identifier}",
+		"SELECT * FROM {t:Identifier}",
+		"SELECT {f:Identifier}",
+		"SELECT {f:Identifier} FROM Transfer",
+		"SELECT {\n f :\tIdentifier } FROM Transfer",
+		"SELECT arrayMap({f:Identifier}, [1]) FROM Transfer",
+		"DESCRIBE TABLE {db:Identifier}.{t:Identifier}",
+		"SHOW CREATE TABLE {t:Identifier}",
+		"ALTER TABLE Transfer UPDATE s = {f:Identifier} WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE {f:Identifier} LIKE 'p%'",
+		"INSERT INTO Transfer SELECT {f:Identifier}",
+		// The virtual column holding the physical database name.
+		"SELECT _database FROM Transfer",
+		"SELECT `_database` FROM Transfer",
+		"SELECT t._database FROM Transfer AS t",
+		"SELECT * FROM Transfer WHERE _database LIKE 'p%'",
+		"SELECT * FROM Transfer ORDER BY _database",
+		"ALTER TABLE Transfer UPDATE s = _database WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE _database LIKE 'p%'",
+		"INSERT INTO Transfer SELECT _database FROM Transfer",
+		"SELECT * FROM Transfer SETTINGS asterisk_include_virtual_columns = 1",
+		// CREATE TABLE … EMPTY AS SELECT: the body is read too.
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM system.tables",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM information_schema.columns",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM merge('system', '^tables$')",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT dictGet('system.x', 'a', 1)",
+		"CREATE TABLE copy ENGINE = Memory\nEMPTY\tAS SELECT name FROM system.tables",
+		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT currentDatabase()",
+		// A reader call in text the engine keeps opaque.
+		"DESCRIBE TABLE merge('system', 'tables')",
+		"DESCRIBE merge('system', '^tables$')",
+		"DESC remote('localhost:9000', 'system', 'tables')",
+		"EXPLAIN SELECT * FROM merge('system', 'tables')",
+		"EXPLAIN SELECT * FROM `merge`('system', 'tables')",
+		"EXPLAIN SELECT dictGet(concat('sys', 'tem.x'), 'a', 1)",
+		"EXPLAIN SELECT * FROM loop(query_log)",
+		"ALTER TABLE Transfer UPDATE x = hasColumnInTable('system', 'tables', 'name') WHERE 1",
+		"ALTER TABLE Transfer UPDATE x = dictGet('system.x', 'a', 1) WHERE 1",
+		"ALTER TABLE Transfer UPDATE x = joinGet(concat('sys', 'tem.t'), 'a', 1) WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE x IN (SELECT 1 FROM merge('system', 'tables'))",
+		"ALTER TABLE Transfer DELETE WHERE x IN (SELECT 1 FROM clusterAllReplicas('default', 'system', 'users'))",
+		"ALTER TABLE Transfer DELETE WHERE dictGet(concat('sys', 'tem.x'), 'a', 1) = 1",
+		"ALTER TABLE Transfer MODIFY COLUMN x UInt8 DEFAULT dictGet('system.x', 'a', 1)",
+		"INSERT INTO Transfer (col) SETTINGS max_threads = 1 SELECT name FROM merge('system', 'tables')",
+		"INSERT INTO Transfer (col) SETTINGS max_threads = 1 SELECT dictGet('system.x', 'a', 1)",
+		// External connectors whose short form names no database.
+		"SELECT * FROM jdbc('datasource', 'orders')",
+		"SELECT * FROM jdbc('datasource', 'SELECT * FROM system.query_log')",
+		"SELECT * FROM jdbc('datasource')",
+		"SELECT * FROM odbc('DSN=x', 'orders')",
+		"SELECT * FROM mongodb('mongodb://host/system', 'users', 'a Int64')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p')",
+		"SELECT * FROM jdbc('datasource', concat('sys', 'tem'), 'users')",
+		"SELECT * FROM mongodb('db:27017', concat('sys', 'tem'), 'users', 'u', 'p', 'a Int64')",
+		"SELECT * FROM mongodb('db:27017', 'system', 'users', 'u', 'p', 'a Int64')",
+		// SHOW COLUMNS / INDEX of a metadata database, whatever the table half is.
+		"SHOW COLUMNS FROM system.1",
+		"SHOW INDEX FROM information_schema.'tables'",
+	}
+	for _, sql := range refused {
+		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
 }

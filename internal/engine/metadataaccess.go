@@ -32,12 +32,20 @@ func isMetadataDatabase(db string) bool {
 //     DESCRIBE FILESYSTEM CACHE;
 //   - a table function, table engine or CLICKHOUSE dictionary source whose
 //     database is not a static name outside those databases (the session
-//     database included), except the external-only forms of jdbc / odbc /
-//     mongodb;
+//     database included); the short forms of jdbc / odbc and the URI form
+//     of mongodb name no database and are refused;
 //   - a string lookup whose name argument is not static, and a
 //     hasColumnInTable remote-host form;
 //   - a version() call and the deployment-identity calls and bare names
-//     (FirstDeploymentIdentityName).
+//     (FirstDeploymentIdentityName);
+//   - an Identifier query parameter anywhere (its value is not in the
+//     request, so it can name any database, table, column or function), and
+//     the `_database` virtual column or the setting that makes `*` expand to
+//     it (metadataNameInText);
+//   - in text no structured walk reads — a command node (EXPLAIN, DESCRIBE,
+//     ALTER TABLE … UPDATE), a Raw ALTER action, a view's raw column-list
+//     item, an opaque INSERT query — any call of a string-lookup function or
+//     of a table function that reads a table by name (opaqueTextCallsReader).
 //
 // ast is the parse of sql. A non-nil error means the statement could not be
 // read in full; callers refuse it.
@@ -46,8 +54,30 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if IdentifierParameterInText(e, sql) {
+		return true, nil
+	}
+	if refused, err := metadataNameInText(e, sql); err != nil || refused {
+		return refused, err
+	}
 	if kind == NodeCommand {
 		if refused, err := metadataCommand(e, sql); err != nil || refused {
+			return refused, err
+		}
+	}
+	opaque := []string{sql}
+	if kind != NodeCommand {
+		if opaque, err = OpaqueStatementTexts(e, ast, sql); err != nil {
+			return false, err
+		}
+		if text, ok, err := OpaqueInsertQueryText(ast); err != nil {
+			return false, err
+		} else if ok {
+			opaque = append(opaque, text)
+		}
+	}
+	for _, text := range opaque {
+		if refused, err := opaqueTextCallsReader(e, text); err != nil || refused {
 			return refused, err
 		}
 	}
@@ -75,8 +105,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return false, fmt.Errorf("engine: decode: %w", err)
 		}
 		found := false
-		check := func(_ map[string]any, d namespaceRefDetail) {
-			if !found && namespaceMayReachMetadata(d.ref) {
+		check := func(fn map[string]any, d namespaceRefDetail) {
+			args, _ := fn["args"].([]any)
+			if !found && namespaceMayReachMetadata(d.ref, len(args)) {
 				found = true
 			}
 		}
@@ -109,8 +140,8 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 // namespaceMayReachMetadata is the namespace half of ReadsMetadata: an IN
 // table operand is checked by CollectObjectRefs alone; a table function,
 // table engine or dictionary source must name a static database outside the
-// metadata databases.
-func namespaceMayReachMetadata(ref NamespaceRef) bool {
+// metadata databases. argCount is the call's argument count.
+func namespaceMayReachMetadata(ref NamespaceRef, argCount int) bool {
 	if isMetadataDatabase(ref.Target.DB) {
 		return true
 	}
@@ -118,12 +149,71 @@ func namespaceMayReachMetadata(ref NamespaceRef) bool {
 		return false
 	}
 	switch strings.ToLower(ref.Name) {
-	case "jdbc", "odbc", "mongodb":
-		// The short / URI forms name an external table only; the
-		// (database, table) forms were checked above.
-		return false
+	case "jdbc", "odbc":
+		// Only f(datasource, database, table) names its database. The short
+		// form reads the datasource's default database, and its second
+		// argument may be a whole query: refused, as rewriter-grpc does.
+		if argCount != 3 {
+			return true
+		}
+	case "mongodb":
+		// The URI form carries its database inside the connection string.
+		if argCount < 6 {
+			return true
+		}
 	}
 	return ref.UsesCurrentDatabase || (ref.Target.DB == "" && !ref.Resolved)
+}
+
+// metadataNameInText reports, anywhere in sql, the `_database` virtual column
+// (deploymentIdentityColumn) written as a bare or quoted name — in a
+// structured expression, a dotted reference (`t._database`) or opaque text
+// alike — or the asterisk_include_virtual_columns setting, which makes `*`
+// expand to it. A string literal that only spells the name is not a hit.
+func metadataNameInText(e Engine, sql string) (bool, error) {
+	toks, err := tokenizeRaw(e, sql)
+	if err != nil {
+		return false, err
+	}
+	for _, tk := range toks {
+		if !isNameTok(tk.TokenType) {
+			continue
+		}
+		if tk.Text == deploymentIdentityColumn || strings.EqualFold(tk.Text, "asterisk_include_virtual_columns") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// opaqueTextCallsReader reports, in text no structured walk reads, a call —
+// a bare or quoted name directly followed by "(" — of a string-lookup
+// function (IsStringLookup) or of a table function that reads a table by
+// name (the functions decodeNamespaceFunctionRefDetail recognises). Their
+// arguments cannot be read reliably from text, so the call itself is refused.
+func opaqueTextCallsReader(e Engine, text string) (bool, error) {
+	toks, err := tokenizeRaw(e, text)
+	if err != nil {
+		return false, err
+	}
+	for i := 0; i+1 < len(toks); i++ {
+		// Any token but a string literal can spell the name: `merge` lexes
+		// as a keyword, and a quoted identifier calls the same function.
+		if toks[i].TokenType == "STRING" || toks[i+1].TokenType != "L_PAREN" {
+			continue
+		}
+		name := toks[i].Text
+		if IsStringLookup(name) {
+			return true, nil
+		}
+		if _, ok := canonicalCallableInName(name); ok {
+			continue // an IN-family call: its operand is CollectObjectRefs'
+		}
+		if _, reader := decodeNamespaceFunctionRefDetail(map[string]any{"name": name}); reader {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // metadataCommand reports a SHOW form that reads a system table or access

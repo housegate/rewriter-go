@@ -70,24 +70,33 @@ func rewriteRefusingMetadata(e engine.Engine, sql string, opts []*pb.RewriteOpti
 			MetadataAccessRefusalApplied: true,
 		}
 	}
+	// reads reports whether text reads metadata; parsed=false when the
+	// engine cannot parse it. `CREATE TABLE … EMPTY AS SELECT …` is checked
+	// without its EMPTY keyword: the engine drops that form's body on parse,
+	// so the check would not see what the body reads.
+	reads := func(text string) (refuse, parsed bool) {
+		stripped, _, err := engine.StripCreateTableEmpty(e, text)
+		if err != nil {
+			return true, true
+		}
+		ast, err := e.ParseOne(stripped)
+		if err != nil {
+			return false, false
+		}
+		found, err := engine.ReadsMetadata(e, ast, stripped)
+		return err != nil || found, true
+	}
 	// A statement the engine cannot parse goes through doRewrite, which
 	// answers the SyntaxError, or parses a form it normalises first.
-	if ast, err := e.ParseOne(sql); err == nil {
-		if reads, rerr := engine.ReadsMetadata(e, ast, sql); rerr != nil || reads {
-			return refuse()
-		}
+	if refused, _ := reads(sql); refused {
+		return refuse()
 	}
 	resp, err := doRewrite(e, sql, opts)
 	if err != nil {
 		return refuse()
 	}
 	if resp.GetCode() == pb.RewriteCode_Success {
-		out := resp.GetSqlAfterRewrite()
-		ast, perr := e.ParseOne(out)
-		if perr != nil {
-			return refuse()
-		}
-		if reads, rerr := engine.ReadsMetadata(e, ast, out); rerr != nil || reads {
+		if refused, parsed := reads(resp.GetSqlAfterRewrite()); refused || !parsed {
 			return refuse()
 		}
 	}
