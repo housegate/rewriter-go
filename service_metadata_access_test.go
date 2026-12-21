@@ -747,3 +747,59 @@ func TestStaticMetadataAccess_InsertFormatShapes(t *testing.T) {
 		}
 	}
 }
+
+// The inline text of an INSERT is left unjudged only when it is data: after a
+// FORMAT clause that is the insert's own data clause and whose format is not
+// Values in any spelling. A quoted or mixed-case Values still has its rows
+// read, and a FORMAT token inside an INSERT … SELECT is part of the query.
+func TestStaticMetadataAccess_InsertFormatCutIsOnlyForData(t *testing.T) {
+	svc := metadataService(t)
+	var refused []string
+	for _, name := range []string{"`Values`", `"Values"`, "“Values”", "`VALUES`", "`values`", "vaLues", "VALUES", "Values"} {
+		for _, head := range []string{"", " (a)", " SETTINGS max_threads = 1", " (a) SETTINGS max_threads = 1"} {
+			refused = append(refused,
+				"INSERT INTO Transfer"+head+" FORMAT "+name+" (version())",
+				"INSERT INTO Transfer"+head+" FORMAT "+name+" ((SELECT count() FROM system.tables))")
+		}
+	}
+	refused = append(refused,
+		// FORMAT as a name inside the query of an INSERT … SELECT.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 AS format FROM system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format('{}', version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format FROM system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 AS format, version()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 WITH 1 AS format SELECT version()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT version() FORMAT CSV",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 VALUES (format('{}', version()))",
+		"INSERT INTO Transfer (format) SETTINGS max_threads = 1 SELECT version()",
+		"INSERT INTO Transfer SELECT 1 AS format FROM system.tables",
+		"INSERT INTO Transfer SELECT format('{}', version())",
+		// A setting value or a format name that is not a plain one.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 (SELECT 1) FORMAT CSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT (SELECT version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT 'CSV'\nversion()",
+	)
+	for _, sql := range refused {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+	}
+	// What follows a data format's name is data, whatever it spells, and a
+	// query that only uses the word is judged on its own content.
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nFORMAT Values (version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, max_block_size = 10 FORMAT TSV\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT `CSV`\nversion()",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 AS format",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format('{}', 'x')",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT Values (1)",
+		"INSERT INTO Transfer FORMAT CSV\n1 FORMAT Values (version())",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}

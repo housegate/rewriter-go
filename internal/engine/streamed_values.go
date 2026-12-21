@@ -157,7 +157,7 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(this)), "SETTINGS") {
 		return 0, 0, false
 	}
-	depth, columns, start := 0, false, -1
+	depth, columns, settings := 0, false, -1
 	for i, tok := range toks {
 		switch {
 		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
@@ -166,20 +166,48 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 			depth--
 			columns = columns || depth == 0
 		case depth != 0 || !columns:
-		case start < 0:
-			if tok.TokenType == "SETTINGS" {
-				start = tok.Span.Start
-			}
-		case tok.TokenType == "FORMAT" && i+1 < len(toks) && toks[i+1].TokenType != "VALUES":
-			// The data after any other format name is not SQL; the
-			// tokenizer does not split it.
-			return start, toks[i+1].Span.End, true
+		case settings < 0 && tok.TokenType == "SETTINGS":
+			settings = i
+		}
+		if settings >= 0 {
+			break
 		}
 	}
-	if start < 0 {
+	if settings < 0 {
 		return 0, 0, false
 	}
+	start = toks[settings].Span.Start
+	// The data after a format name other than Values is not SQL; the
+	// tokenizer does not split it. That is so only when the FORMAT keyword
+	// is the insert's data clause itself, the token that ends the SETTINGS
+	// list: a FORMAT token further on belongs to a query (`… SELECT 1 AS
+	// format FROM t`, `… SELECT format('{}', x)`), whose text is SQL to its
+	// end.
+	// Each setting must also have a plain value, so that nothing between the
+	// SETTINGS keyword and FORMAT can be a query of its own.
+	assignments, next, ok := parseSettingAssignments(toks, settings+1)
+	for _, a := range assignments {
+		ok = ok && a.PlainValue
+	}
+	if ok && next+1 < len(toks) && toks[next].TokenType == "FORMAT" && formatNameIsData(toks[next+1]) {
+		return start, toks[next+1].Span.End, true
+	}
 	return start, len(sql), true
+}
+
+// formatNameIsData reports a format name after which an INSERT's inline text
+// is data and not SQL: a name (never a bracket, a literal or an operator)
+// other than Values.
+func formatNameIsData(name rawToken) bool {
+	return rawTableNameTok(name) && !formatNameIsValues(name)
+}
+
+// formatNameIsValues reports a format name that is Values in any spelling.
+// ClickHouse reads the name as an identifier and looks the format up
+// case-insensitively, so `Values`, a quoted "Values" and vaLues all name the
+// format whose rows are expressions it evaluates.
+func formatNameIsValues(name rawToken) bool {
+	return name.TokenType == "VALUES" || !isStringLiteralToken(name) && strings.EqualFold(name.Text, "Values")
 }
 
 // valuesDataStart returns the byte offset in sql from which ClickHouse reads

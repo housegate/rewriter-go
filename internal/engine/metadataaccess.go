@@ -60,12 +60,18 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	// scans below read the statement up to the format name only, as
 	// CheckParsedInFull does. FORMAT Values rows are expressions and stay.
 	if insertHasFormatClause(ast) {
-		tail, ok, err := insertFormatTail(e, sql)
+		toks, err := tokenizeRaw(e, sql)
 		if err != nil {
 			return false, err
 		}
-		if head := sql[:len(sql)-len(tail)]; ok && !strings.HasSuffix(strings.ToUpper(head), "VALUES") {
-			sql = head
+		// The data clause is the last FORMAT token (insertFormatTail).
+		for i := len(toks) - 2; i >= 0; i-- {
+			if toks[i].TokenType == "FORMAT" {
+				if name := toks[i+1]; formatNameIsData(name) {
+					sql = sql[:name.Span.End]
+				}
+				break
+			}
 		}
 	} else if kind == NodeInsert {
 		// `INSERT INTO t (cols) SETTINGS … FORMAT <name> <data>`: Polyglot

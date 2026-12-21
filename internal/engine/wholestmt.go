@@ -60,7 +60,7 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 				// follows the format name as Values data, so only
 				// whitespace may follow it: a comment there is not a
 				// comment to ClickHouse, and rewriter-grpc refuses it too.
-				if name := toks[i+1]; name.TokenType == "VALUES" &&
+				if name := toks[i+1]; formatNameIsValues(name) &&
 					!isClickHouseInsertWhitespace(sql[name.Span.End:]) {
 					return fmt.Errorf("%w: text after a streamed FORMAT %s: %q",
 						ErrNotParsedInFull, name.Source, excerpt(sql[name.Span.End:]))
