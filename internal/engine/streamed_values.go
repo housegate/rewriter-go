@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // streamedValuesStandIn is the format name parsed in place of a streamed
@@ -222,17 +223,75 @@ func formatNameIsData(name rawToken) bool {
 //     know.
 //
 // It reports the last two cases, which the caller refuses: text the server
-// would parse and the rewriter did not judge. The statement scanner
-// (opaqueSQLTokens) stands in for the server's lexer.
+// would parse and the rewriter did not judge. What the server's lexer skips
+// before and between the keywords was measured too, and is narrower than a
+// general SQL comment rule: `--` and `//` to the end of the line, `#` only
+// when a space or `!` follows it, and a `/* … */` block (nested) only when it
+// is closed. `#SKU`, a lone `#` and an unclosed `/*` are the first bytes of
+// row data, and so is everything after them.
 func insertFormatTailIsGrammar(tail string) bool {
 	if strings.HasPrefix(tail, ";") {
 		return !isClickHouseInsertWhitespace(tail[1:])
 	}
-	toks := opaqueSQLTokens(tail, 2)
-	if len(toks) > 0 && toks[0] == "SETTINGS" {
+	// skip returns the offset of the first byte at or after i that is neither
+	// whitespace nor a comment the server's lexer skips.
+	skip := func(i int) int {
+		for i < len(tail) {
+			rest := tail[i:]
+			r, size := utf8.DecodeRuneInString(rest)
+			switch {
+			case isOpaqueSQLSpace(rest[0]):
+				i++
+			case r >= utf8.RuneSelf && isClickHouseUnicodeSpace(r):
+				i += size
+			case strings.HasPrefix(rest, "--"), strings.HasPrefix(rest, "//"),
+				strings.HasPrefix(rest, "# "), strings.HasPrefix(rest, "#!"):
+				end := strings.IndexByte(rest, '\n')
+				if end < 0 {
+					return len(tail)
+				}
+				i += end + 1
+			case strings.HasPrefix(rest, "/*"):
+				depth, j := 1, 2
+				for j < len(rest) && depth > 0 {
+					switch {
+					case strings.HasPrefix(rest[j:], "/*"):
+						depth++
+						j += 2
+					case strings.HasPrefix(rest[j:], "*/"):
+						depth--
+						j += 2
+					default:
+						j++
+					}
+				}
+				if depth > 0 {
+					return i // an unclosed block is data
+				}
+				i += j
+			default:
+				return i
+			}
+		}
+		return i
+	}
+	// word returns the bare word at i, upper-cased, and the offset after it.
+	word := func(i int) (string, int) {
+		j := i
+		for j < len(tail) && isOpaqueSQLWordPart(tail[j]) {
+			j++
+		}
+		return strings.ToUpper(tail[i:j]), j
+	}
+	first, next := word(skip(0))
+	if first == "SETTINGS" {
 		return true
 	}
-	return len(toks) == 2 && toks[0] == "PARALLEL" && toks[1] == "WITH"
+	if first != "PARALLEL" {
+		return false
+	}
+	second, _ := word(skip(next))
+	return second == "WITH"
 }
 
 // formatNameIsValues reports a format name that is Values in any spelling.

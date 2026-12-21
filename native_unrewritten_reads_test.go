@@ -429,6 +429,7 @@ func TestInsertFormatTailGrammarIsRefused(t *testing.T) {
 		{"static", staticTableMapOpts(map[string]string{"db1.o": "p_o"})},
 		{"dynamic", tablerefOpts(false)},
 		{"dynamic+si", tablerefOpts(true)},
+		{"no rewrite", nil},
 	}
 	for _, m := range modes {
 		for _, sql := range []string{
@@ -447,6 +448,21 @@ func TestInsertFormatTailGrammarIsRefused(t *testing.T) {
 			"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV; " + marker,
 		} {
 			refusedVerbatim(t, e, m.name, m.opts, sql)
+		}
+		// A `#` not followed by a space or `!` is not a comment to the
+		// server, so the data starts at it and is forwarded byte for byte.
+		for _, data := range []string{"\n#SKU\nSETTINGS item", "\n#SKU\nPARALLEL WITH more", "\n#\nPARALLEL WITH more", "\n/* open\nSETTINGS item"} {
+			sql := "INSERT INTO db1.o FORMAT CSV" + data
+			resp, err := doRewrite(e, sql, m.opts)
+			if err != nil || resp.GetCode() != pb.RewriteCode_Success {
+				t.Errorf("%s: %q: got %v %s (%s), want Success", m.name, sql, err, resp.GetCode(), resp.GetMessage())
+			} else if !strings.HasSuffix(resp.GetSqlAfterRewrite(), " FORMAT CSV"+data) {
+				t.Errorf("%s: %q: the data was not forwarded verbatim: %q", m.name, sql, resp.GetSqlAfterRewrite())
+			}
+		}
+		// The comment forms the server does skip do not hide the keywords.
+		for _, comment := range []string{"# c\n", "#!c\n", "-- c\n", "--c\n", "// c\n", "/* c */", "/* /* */ */", "/**/"} {
+			refusedVerbatim(t, e, m.name, m.opts, "INSERT INTO db1.o FORMAT CSV\n"+comment+"PARALLEL WITH "+marker)
 		}
 		// Row data, whatever it spells: the server inserts it.
 		for _, sql := range []string{

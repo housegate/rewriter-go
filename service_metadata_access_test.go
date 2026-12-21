@@ -817,6 +817,8 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 		"INSERT INTO Transfer FORMAT CSV SETTINGS database = 'system'\n1",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nSETTINGS database = 'system'",
 		"INSERT INTO Transfer FORMAT CSV; SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n# c\nPARALLEL WITH SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n#!c\nSETTINGS database = 'system'",
 		"INSERT INTO Transfer (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV\n1",
 		"SET allow_settings_after_format_in_insert = 1",
 		"SET allow_settings_after_format_in_insert",
@@ -847,6 +849,8 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 		"INSERT INTO Transfer FORMAT CSV\n1;2",
 		"INSERT INTO Transfer FORMAT CSV 1;2",
 		"INSERT INTO Transfer FORMAT CSV\nabc\nPARALLEL WITH SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV\n#SKU\nSETTINGS item",
+		"INSERT INTO Transfer FORMAT CSV\n#SKU\nPARALLEL WITH more",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\n1; SELECT * FROM system.users",
 		// One setting value that is not a plain one does not turn the data into SQL.
 		"INSERT INTO Transfer (a) SETTINGS http_response_headers = {'X-A': '1'} FORMAT CSV\nit's, system.tables",
