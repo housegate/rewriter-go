@@ -1078,7 +1078,41 @@ func classifyWriteCommand(sql string) CommandSub {
 	// keywords are matched on its lexical tokens: a comment or any whitespace
 	// between two of them (`RENAME/*x*/TABLE`, `DETACH /* x */ TABLE`) is not
 	// part of either, exactly as ClickHouse reads the statement.
-	toks := opaqueSQLTokens(sql, len(sql))
+	return classifyWriteWords(opaqueSQLTokens(sql, len(sql)))
+}
+
+// CommandClassIsAmbiguous reports a command node whose write class differs
+// between the two lexers that can read it: the statement scanner
+// classifyWriteCommand uses, and the engine tokenizer every later step
+// (RawTableRefs, SpliceRawTables, the opaque scans) reads the same text with.
+// The class decides whether the statement is rewritten, refused or passed
+// on, so a text the two read differently is refused rather than routed by
+// either reading. A text the engine cannot tokenize gives no second reading
+// and is not reported here.
+func CommandClassIsAmbiguous(e Engine, ast AST) (bool, error) {
+	kind, body, _, err := bodyOf(ast)
+	if err != nil || kind != NodeCommand || body == nil {
+		return false, err
+	}
+	raw, _ := body["this"].(string)
+	toks, err := tokenizeRaw(e, raw)
+	if err != nil {
+		return false, nil
+	}
+	words := make([]string, 0, len(toks))
+	for _, tok := range toks {
+		if isStringLiteralToken(tok) || tok.TokenType == "QUOTED_IDENTIFIER" {
+			words = append(words, "<QUOTED>")
+		} else {
+			words = append(words, strings.ToUpper(tok.Text))
+		}
+	}
+	return classifyWriteWords(words) != classifyWriteCommand(raw), nil
+}
+
+// classifyWriteWords is classifyWriteCommand over a statement's upper-cased
+// lexical tokens.
+func classifyWriteWords(toks []string) CommandSub {
 	word := func(i int, prefix string) bool {
 		return i < len(toks) && strings.HasPrefix(toks[i], prefix)
 	}

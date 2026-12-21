@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -1726,5 +1727,96 @@ func TestClassifyWriteCommand_slashCommentsAndUnicodeQuotes(t *testing.T) {
 		if got := classifyWriteCommand(c.sql); got != c.sub {
 			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
 		}
+	}
+}
+
+// The statement scanner reads what ClickHouse's lexer reads: a line comment
+// ends at the next line feed only (a carriage return is inside it), `$` is a
+// word character, a heredoc needs its closing tag, a word may start with a
+// digit, and the Unicode code points ClickHouse skips as whitespace separate
+// words. None of them may hide, or invent, the keyword that classifies the
+// statement.
+func TestClassifyWriteCommand_scannerMatchesClickHouseLexer(t *testing.T) {
+	cases := []struct {
+		sql string
+		sub CommandSub
+	}{
+		// A carriage return does not end a line comment.
+		{"ALTER TABLE db.x --\r '\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x //\r '\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x #\r '\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"DETACH --\r USER\nTABLE db.x", CmdBareReject},
+		{"ATTACH --\r '\nTABLE db.x", CmdBareReject},
+		{"DROP --\r USER\nDICTIONARY db.d", CmdBareReject},
+		{"RENAME --\r '\nTABLE db.x TO db.z", CmdRename},
+		{"RENAME --\r DATABASE\r\nTABLE db.x TO db.z", CmdRename},
+		{"DETACH -- TABLE\r\nUSER u", CmdNone},
+		// `$` is a word character; a heredoc needs its closing tag.
+		{"ALTER TABLE db.x CLEAR COLUMN IF EXISTS c$$, UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x ON CLUSTER cl$$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x ON CLUSTER $a$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x$$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x ON CLUSTER $$ UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x MODIFY COMMENT $$ UPDATE $$", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT $t1$ UPDATE $t$ $t1$", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT $t$ x $t$, UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x MODIFY COMMENT $t$UPDATE", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT a$UPDATE", CmdNone},
+		// A word that starts with a digit is one token.
+		{"ALTER TABLE db.x MODIFY COMMENT 1UPDATE", CmdNone},
+		{"ALTER TABLE 1x UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		// ClickHouse's Unicode whitespace separates words.
+		{"ALTER\u200bTABLE db.x UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"DETACH\u00a0TABLE db.x", CmdBareReject},
+		{"DETACH\u2060TABLE db.x", CmdBareReject},
+		{"DETACH\u180eTABLE db.x", CmdBareReject},
+		{"DROP\u200d\u3000DICTIONARY db.d", CmdBareReject},
+		{"\ufeffRENAME\u2028TABLE db.x TO db.z", CmdRename},
+	}
+	for _, c := range cases {
+		if got := classifyWriteCommand(c.sql); got != c.sub {
+			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
+		}
+	}
+}
+
+// A command the statement scanner and the engine tokenizer classify
+// differently is reported, so the handler refuses it instead of routing it by
+// either reading.
+func TestCommandClassIsAmbiguous(t *testing.T) {
+	e := newTestEngine(t)
+	command := func(text string) AST {
+		b, err := json.Marshal(map[string]any{NodeCommand: map[string]any{"this": text}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return AST(b)
+	}
+	for text, want := range map[string]bool{
+		// The tokenizer splits a hex number from the word glued to it; the
+		// scanner, like ClickHouse, reads one token.
+		"ALTER TABLE db.x MODIFY COMMENT 0x1FUPDATE":                       true,
+		"RENAME TABLE db.x TO db.z":                                        false,
+		"RENAME/*x*/TABLE db.x TO db.z":                                    false,
+		"RENAME --\r '\nTABLE db.x TO db.z":                                false,
+		"EXCHANGE TABLES db.x AND db.z":                                    false,
+		"ALTER TABLE db.x UPDATE a = 1 WHERE 1":                            false,
+		"ALTER TABLE “x\\” UPDATE a = 1 WHERE 1":                           false,
+		"ALTER TABLE db.x$$ UPDATE a = 1 WHERE 1":                          false,
+		"ALTER\u200bTABLE db.x UPDATE a = 1 WHERE 1":                       false,
+		"ALTER TABLE db.x UPDATE a = $$UPDATE$$ WHERE 'UPDATE' = `UPDATE`": false,
+		"DETACH TABLE db.x":                                                false,
+		"DROP DICTIONARY db.d":                                             false,
+		"DROP USER u":                                                      false,
+		"SHOW TABLES":                                                      false,
+		"GRANT SELECT ON db.t TO u":                                        false,
+	} {
+		got, err := CommandClassIsAmbiguous(e, command(text))
+		if err != nil || got != want {
+			t.Errorf("CommandClassIsAmbiguous(%q) = %v, %v; want %v", text, got, err, want)
+		}
+	}
+	if got, err := CommandClassIsAmbiguous(e, AST(`{"select":{}}`)); err != nil || got {
+		t.Errorf("a statement that is not a command: %v, %v", got, err)
 	}
 }

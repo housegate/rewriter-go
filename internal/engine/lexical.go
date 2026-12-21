@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -1507,7 +1506,7 @@ func opaqueSQLTokens(sql string, maxTokens int) []string {
 			i++
 		case sql[i] >= utf8.RuneSelf:
 			r, size := utf8.DecodeRuneInString(sql[i:])
-			if r == '\uFEFF' || unicode.IsSpace(r) {
+			if isClickHouseUnicodeSpace(r) {
 				i += size
 				continue
 			}
@@ -1519,14 +1518,16 @@ func opaqueSQLTokens(sql string, maxTokens int) []string {
 			toks = append(toks, "<NONASCII>")
 			i += size
 		case i+1 < len(sql) && (sql[i] == '-' && sql[i+1] == '-' || sql[i] == '/' && sql[i+1] == '/'):
-			// `--` and `//` both start a comment that runs to the end of the line.
+			// `--` and `//` both start a comment that runs to the end of the
+			// line, which is the next line feed only: a carriage return is
+			// part of the comment.
 			i += 2
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
+			for i < len(sql) && sql[i] != '\n' {
 				i++
 			}
 		case sql[i] == '#':
 			i++
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
+			for i < len(sql) && sql[i] != '\n' {
 				i++
 			}
 		case i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*':
@@ -1564,15 +1565,14 @@ func opaqueSQLTokens(sql string, maxTokens int) []string {
 				break
 			}
 			toks = append(toks, "<QUOTED>")
-		case sql[i] == '$':
-			if end, ok := opaqueDollarStringEnd(sql, i); ok {
-				i = end
-				toks = append(toks, "<QUOTED>")
-				continue
-			}
-			toks = append(toks, "$")
-			i++
-		case isOpaqueSQLWordStart(sql[i]):
+		case sql[i] == '$' && opaqueDollarStringStarts(sql, i):
+			i, _ = opaqueDollarStringEnd(sql, i)
+			toks = append(toks, "<QUOTED>")
+		case isOpaqueSQLWordPart(sql[i]):
+			// A word: letters, digits, `_` and `$`, as ClickHouse's lexer
+			// reads a bare word. One that starts with a digit (`1x`) or a
+			// `$` that opens no heredoc (`$a$` without a closing tag, `c$$`)
+			// is a single token too, never a keyword after its first byte.
 			start := i
 			i++
 			for i < len(sql) && isOpaqueSQLWordPart(sql[i]) {
@@ -1611,9 +1611,17 @@ func opaqueUnicodeQuoteEnd(sql string, start int) (int, bool) {
 	return len(sql), true
 }
 
+// opaqueDollarStringStarts reports a heredoc string at sql[start]: `$tag$`
+// with a later `$tag$` to close it. Without the closing tag ClickHouse reads
+// no string there, only a word holding `$`.
+func opaqueDollarStringStarts(sql string, start int) bool {
+	_, ok := opaqueDollarStringEnd(sql, start)
+	return ok
+}
+
 func opaqueDollarStringEnd(sql string, start int) (int, bool) {
 	i := start + 1
-	for i < len(sql) && (isOpaqueSQLWordPart(sql[i])) {
+	for i < len(sql) && sql[i] != '$' && isOpaqueSQLWordPart(sql[i]) {
 		i++
 	}
 	if i >= len(sql) || sql[i] != '$' {
@@ -1623,9 +1631,22 @@ func opaqueDollarStringEnd(sql string, start int) (int, bool) {
 	rest := sql[i+1:]
 	closeAt := strings.Index(rest, delim)
 	if closeAt < 0 {
-		return len(sql), true
+		return start, false
 	}
 	return i + 1 + closeAt + len(delim), true
+}
+
+// isClickHouseUnicodeSpace reports the non-ASCII code points ClickHouse's
+// lexer skips as whitespace between tokens (its skipWhitespacesUTF8): U+0085,
+// U+00A0, U+180E, U+2000 to U+200D (the zero-width space and joiners
+// included), U+2028, U+2029, U+202F, U+205F, U+2060, U+3000 and U+FEFF. Any
+// other non-ASCII byte outside a quote is an error token to ClickHouse.
+func isClickHouseUnicodeSpace(r rune) bool {
+	switch r {
+	case '\u0085', '\u00a0', '\u180e', '\u2028', '\u2029', '\u202f', '\u205f', '\u2060', '\u3000', '\ufeff':
+		return true
+	}
+	return r >= '\u2000' && r <= '\u200d'
 }
 
 func isOpaqueSQLSpace(b byte) bool {
@@ -1642,7 +1663,7 @@ func isOpaqueSQLWordStart(b byte) bool {
 }
 
 func isOpaqueSQLWordPart(b byte) bool {
-	return isOpaqueSQLWordStart(b) || b >= '0' && b <= '9'
+	return isOpaqueSQLWordStart(b) || b >= '0' && b <= '9' || b == '$'
 }
 
 func malformedSecurityRegionHasLiveView(toks []rawToken, start int) bool {

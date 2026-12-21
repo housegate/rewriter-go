@@ -49,6 +49,16 @@ func RewriteWrite(e engine.Engine, ast engine.AST, sql string, opts []*pb.Rewrit
 	case engine.NodeInsert:
 		return dispatchInsert(e, ast, sql, info, opts, sel)
 	case engine.NodeCommand:
+		// A command whose write class the two lexers read differently is
+		// refused, in every mode, instead of being routed by either reading.
+		if ambiguous, err := engine.CommandClassIsAmbiguous(e, ast); err != nil {
+			return nil, false, err
+		} else if ambiguous {
+			resp := newWriteResp(pb.StatementType_STATEMENT_TYPE_UNSPECIFIED)
+			rejectUnsupported(resp, engine.UnsupportedStatementMessage)
+			resp.SqlAfterRewrite = sql
+			return resp, true, nil
+		}
 		return dispatchCommand(e, ast, sql, info, sel)
 	case engine.NodeRaw:
 		// DDL polyglot couldn't structure (CREATE LIVE/WINDOW VIEW, ALTER
