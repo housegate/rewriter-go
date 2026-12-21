@@ -190,7 +190,7 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 	// SETTINGS keyword and FORMAT can be a query of its own.
 	ok, next := true, settings+1
 	for i := next; ok; {
-		end, bare, isItem := settingsItem(toks, i)
+		end, bare, isItem := settingsItem(toks, i, true)
 		if ok = isItem; !ok {
 			break
 		}
@@ -233,8 +233,12 @@ func opaqueInsertQuery(e Engine, sql string, toks []rawToken, start int) (first,
 	}
 	// The list ends where the item grammar the server was measured to accept
 	// ends (settingsItemsEnd): an item may have no value.
-	next, ok = settingsItemsEnd(toks, first+1)
-	if !ok || next >= len(toks) || !settingsListEnd(toks[next]) || toks[next].TokenType == "FORMAT" {
+	next, ok = settingsItemsEnd(toks, first+1, true)
+	if !ok || next >= len(toks) || toks[next].TokenType == "FORMAT" {
+		return 0, 0, nil, false
+	}
+	// A query starts with SELECT, WITH or, FROM-first, with FROM.
+	if !settingsListEnd(toks[next]) && !(opaqueKeyword(toks[next]) && strings.EqualFold(toks[next].Text, "FROM")) {
 		return 0, 0, nil, false
 	}
 	text := sql[toks[next].Span.Start:]

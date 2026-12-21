@@ -576,6 +576,10 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"SET max_threads = 1 PARALLEL WITH SET " + s3,
 			"SET max_threads = 1 PARALLEL WITH SET " + s3 + ", max_threads = 1",
 			"SET " + s3 + " PARALLEL WITH SELECT 1",
+			"SET param_x = [1, 2], " + s3,
+			"SET param_x = (1, 2), " + s3 + " PARALLEL WITH SET max_threads = 1",
+			"INSERT INTO db1.o (a) SETTINGS param_x = [1, 2], " + s3 + " VALUES (1)",
+			"INSERT INTO db1.o (a) SETTINGS " + s3 + " FROM db1.o SELECT a",
 			"EXPLAIN SELECT a FROM db1.o SETTINGS max_threads = 1, " + s3,
 			"ALTER TABLE db1.o DELETE WHERE a = 1 SETTINGS max_threads = 1, " + s3,
 		} {

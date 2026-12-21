@@ -424,15 +424,24 @@ func ValuelessRefusedSettingInText(e Engine, text string) (name string, hit bool
 	word := func(i int, w string) bool {
 		return i >= 0 && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, w)
 	}
+	// The first SETTINGS keyword of an INSERT, or of the text that starts at
+	// it (the text after an INSERT's column list), opens the header list.
+	header := len(toks) > 0 && (word(0, "INSERT") || word(0, "SETTINGS"))
 	for i := range toks {
 		// A list follows a SETTINGS keyword, and the SET that starts the
 		// text or a statement chained to it with PARALLEL WITH.
 		opens := word(i, "SETTINGS") && settingsKeywordOpensAList(toks, i) ||
 			word(i, "SET") && (i == 0 || word(i-1, "WITH") && word(i-2, "PARALLEL"))
 		if opens {
-			if name, hit := valuelessRefusedSetting(toks[i+1:]); hit {
+			if name, hit := valuelessRefusedSetting(toks[i+1:], header && word(i, "SETTINGS")); hit {
 				return name, true, nil
 			}
+		}
+		// A target table named settings is no list and leaves the header
+		// list still to come.
+		if header && word(i, "SETTINGS") {
+			_, _, isList := settingsItem(toks, i+1, true)
+			header = !isList
 		}
 	}
 	return "", false, nil
@@ -484,18 +493,22 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 //   - a name: a bare word or a quoted identifier, with any `.name` parts;
 //   - then nothing (a value-less item), or `=` / `==` and one value: an
 //     optional sign and one literal or word (a number in any spelling, a
-//     string, a heredoc, DEFAULT, true, …), or one balanced `{…}` group (a
-//     map, a typed parameter);
+//     string, a heredoc, DEFAULT, true, …), or one balanced `{…}`, `[…]`
+//     or `(…)` group without a sign (a map, a typed parameter; an array or a
+//     tuple, which the server takes for a name that starts with param_ and
+//     the walk takes for any name);
 //   - followed by a comma, after which the next item is read, or by the end
-//     of the list (settingsItemEnds).
+//     of the list (settingsItemEnds). In the list between an INSERT's target
+//     and its query (header) FROM ends an item too: a FROM-first query may
+//     follow that list and no other (measured).
 //
 // A refused name the server accepts bare (valuelessSettingRejected excludes
 // the others) is reported when it is itself a complete value-less item.
 // ASC and DESC, which follow a column named settings in an ORDER BY and are
 // no settings (measured), start no list.
-func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
+func valuelessRefusedSetting(toks []rawToken, header bool) (name string, hit bool) {
 	for i := 0; ; {
-		end, bare, ok := settingsItem(toks, i)
+		end, bare, ok := settingsItem(toks, i, header)
 		if !ok {
 			return "", false
 		}
@@ -520,8 +533,8 @@ func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
 // item grammar of valuelessRefusedSetting, and returns the index of the token
 // after it. bare reports an item without a value. ok is false when toks[i]
 // starts no item or what follows the item cannot follow one
-// (settingsItemEnds).
-func settingsItem(toks []rawToken, i int) (end int, bare, ok bool) {
+// (settingsItemEnds; in an INSERT header, FROM as well).
+func settingsItem(toks []rawToken, i int, header bool) (end int, bare, ok bool) {
 	if i >= len(toks) || !rawTableNameTok(toks[i]) {
 		return i, false, false
 	}
@@ -531,33 +544,40 @@ func settingsItem(toks []rawToken, i int) (end int, bare, ok bool) {
 	bare = i >= len(toks) || toks[i].TokenType != "EQ"
 	if !bare {
 		i++
+		group := map[string]string{"L_BRACKET": "R_BRACKET", "L_PAREN": "R_PAREN"}
 		if i < len(toks) && (toks[i].TokenType == "DASH" || toks[i].TokenType == "PLUS") {
-			i++
+			i, group = i+1, nil
 		}
 		switch {
 		case i >= len(toks):
 			return i, false, false
-		case toks[i].TokenType == "L_BRACE":
-			group, closed := balancedTokenGroupEnd(toks, i, "L_BRACE", "R_BRACE")
+		case toks[i].TokenType == "L_BRACE" || group[toks[i].TokenType] != "":
+			closing := "R_BRACE"
+			if toks[i].TokenType != "L_BRACE" {
+				closing = group[toks[i].TokenType]
+			}
+			after, closed := balancedTokenGroupEnd(toks, i, toks[i].TokenType, closing)
 			if !closed {
 				return i, false, false
 			}
-			i = group
+			i = after
 		case strings.HasSuffix(toks[i].TokenType, "NUMBER"), strings.HasSuffix(toks[i].TokenType, "STRING"), rawTableNameTok(toks[i]):
 			i++
 		default:
 			return i, false, false
 		}
 	}
-	return i, bare, settingsItemEnds(toks, i)
+	from := header && i < len(toks) && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, "FROM")
+	return i, bare, from || settingsItemEnds(toks, i)
 }
 
 // settingsItemsEnd returns the index of the token that follows the settings
 // list starting at toks[i]: the list is read item by item with settingsItem,
 // across the commas between items. ok is false when the text is no list.
-func settingsItemsEnd(toks []rawToken, i int) (end int, ok bool) {
+// header says the list is an INSERT's header list.
+func settingsItemsEnd(toks []rawToken, i int, header bool) (end int, ok bool) {
 	for {
-		end, _, ok := settingsItem(toks, i)
+		end, _, ok := settingsItem(toks, i, header)
 		if !ok {
 			return 0, false
 		}
@@ -939,9 +959,11 @@ func decodeSettingAssignment(item any) SettingAssignment {
 
 // trueLiteralNode is trueLiteralTokens for a structured value: the boolean
 // true, the number literal 1 or a string literal '1' / 'true' (any case).
-// Polyglot's value is decoded, so the token backstop (SettingsBackstop),
-// which reads the raw lexeme, is the authority on spelling; this check only
-// keeps the structured path no wider than it.
+// Polyglot's value is decoded, so a string spelled with an escape that
+// decodes to one of those passes here, as it does on the server. Dynamic
+// mode also runs the token backstop (SettingsBackstop), which reads the raw
+// lexeme and is stricter; the metadata-access path asks only this for a
+// parsed statement.
 func trueLiteralNode(node any) bool {
 	m, ok := node.(map[string]any)
 	if !ok || len(m) != 1 {

@@ -114,6 +114,9 @@ func TestValuelessRefusedSettingFromTheParse(t *testing.T) {
 		"SQL_a.where = 1", "SQL_a.settings = 1", "SQL_a.union = 1", "SQL_a.as = 1", "SQL_a.`x y` = 1",
 		"SQL_a.1b = 1", "SQL_format = 1",
 		"SQL_x = NULL", "SQL_x = +1", "SQL_x = 1.5", "SQL_x = inf", "SQL_x = -inf", "SQL_x = x'41'",
+		// An array or a tuple, which the server takes for a param_ name.
+		"param_x = [1, 2]", "param_x = (1, 2)", "`param_x` = [1, 2]", "param_a.b = [1, 2]", "param_x = [[1], (2, 3)]",
+		"param_x = []", "param_x = ()", "param_x = [1, {'a': 'b'}]", "param_x = ((1, 2), [3])", "param_x = [NULL, true]",
 	} {
 		for _, list := range []string{
 			"SELECT a FROM t SETTINGS %s",
@@ -220,6 +223,18 @@ func TestValuelessWalkReadsEveryItemTheServerAccepts(t *testing.T) {
 		"SQL_x = -inf",
 		"SQL_x = x'41'",
 		"SQL_x = true",
+		// An array or a tuple, which the server takes for a param_ name.
+		"param_x = [1, 2]",
+		"param_x = (1, 2)",
+		"`param_x` = [1, 2]",
+		"\"param_x\" = (1, 2)",
+		"param_a.b = [1, 2]",
+		"param_x = [[1], (2, 3)]",
+		"param_x = []",
+		"param_x = ()",
+		"param_x = [1, {'a': 'b'}]",
+		"param_x = ((1, 2), [3])",
+		"param_x = [NULL, true]",
 	}
 	for _, item := range items {
 		for _, sql := range []string{
@@ -274,6 +289,18 @@ func TestValuelessRefusedSettingInText(t *testing.T) {
 		"SHOW CHANGED SETTINGS":                                                               "",
 		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1":                                  "",
 		"DROP SETTINGS PROFILE IF EXISTS p":                                                   "",
+		// The list between an INSERT's target and its query: FROM ends an
+		// item there, in front of a FROM-first query, and nowhere else.
+		"INSERT INTO t SETTINGS " + b + " FROM o SELECT a":                                              b,
+		"INSERT INTO t SETTINGS max_threads = 1, " + b + " FROM o SELECT a":                             b,
+		"SETTINGS " + b + " FROM o SELECT a":                                                            b,
+		"SETTINGS param_x = [1], " + b + " (SELECT 1)":                                                  b,
+		"INSERT INTO settings (a) SETTINGS " + b + " FROM o SELECT a":                                   b,
+		"INSERT INTO t SETTINGS max_threads = 1 FROM o SELECT a":                                        "",
+		"INSERT INTO t SETTINGS max_threads = 1 SELECT a FROM o SETTINGS max_threads = 1, final FROM x": "",
+		"EXPLAIN SELECT settings s, user_dialect FROM t":                                                "",
+		"EXPLAIN SELECT a FROM t SETTINGS param_x = [1, 2], " + b:                                       b,
+		"DELETE WHERE a = 1 SETTINGS param_x = (1, 2), " + b:                                            b,
 		// Over-refused: no parse tells this table from the clause keyword.
 		"EXPLAIN SELECT a FROM settings s, user_dialect": "user_dialect",
 	} {
@@ -327,6 +354,15 @@ func TestValuelessRefusedSettingInSet(t *testing.T) {
 		"SET max_threads == 1, " + b + " PARALLEL WITH SET max_threads = 1":                             b,
 		"SET max_threads = DEFAULT, " + b + " PARALLEL WITH SET max_threads = 1":                        b,
 		"SET log_comment = $$hi$$, " + b + " PARALLEL WITH SET max_threads = 1":                         b,
+		"SET param_x = [1, 2], " + b:                                                                    b,
+		"SET param_x = (1, 2), " + b:                                                                    b,
+		"SET `param_x` = [1, 2], " + b:                                                                  b,
+		"SET \"param_x\" = (1, 2), " + b:                                                                b,
+		"SET param_a.b = [1, 2], " + b:                                                                  b,
+		"SET param_x = [1, 2], " + b + " PARALLEL WITH SET max_threads = 1":                             b,
+		"SET param_x = [1, 2], max_threads = 1":                                                         "",
+		"SET param_x = [" + b + "]":                                                                     "",
+		"SET param_x = -[1], " + b:                                                                      "",
 		"SET max_threads = 1 PARALLEL WITH SET " + b:                                                    b,
 		"SET max_threads = 1 PARALLEL WITH SET " + b + ", max_threads = 1":                              b,
 		"SET max_threads = 1 PARALLEL WITH SET max_threads = 2 PARALLEL WITH SET max_threads = 3, " + b: b,

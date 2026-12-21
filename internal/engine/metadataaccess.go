@@ -528,7 +528,7 @@ func metadataSettingRefused(e Engine, ast AST, sql, kind string) (bool, error) {
 			if _, hit := refusedSettingAssigned(toks[first+1 : next]); hit {
 				return true, nil
 			}
-			if _, hit := valuelessRefusedSetting(toks[first+1 : next]); hit {
+			if _, hit := valuelessRefusedSetting(toks[first+1:next], true); hit {
 				return true, nil
 			}
 			if _, hit, err := AssignedRefusedSetting(query); err != nil || hit {
