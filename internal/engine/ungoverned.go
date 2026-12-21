@@ -448,9 +448,10 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 	// splits a Raw action at a comma inside a bracket group, and the joined
 	// text makes the group whole again) without one action's shape — an ADD
 	// PROJECTION body — changing how another is scanned.
-	// An EXPLAIN or TABLE subquery in any action (opaqueParenQueryAt).
+	// An EXPLAIN or TABLE subquery in any action (opaqueParenQueryAt), and a
+	// TABLE query that continues a set operation (opaqueSetOperandTableAt).
 	for i := range toks {
-		if opaqueParenQueryAt(toks, i) {
+		if opaqueParenQueryAt(toks, i) || opaqueSetOperandTableAt(toks, i) {
 			return true
 		}
 	}
@@ -508,6 +509,21 @@ func opaqueParenQueryAt(toks []rawToken, i int) bool {
 		return true
 	}
 	return opaqueTableQueryAt(toks, i)
+}
+
+// opaqueSetOperandTableAt reports a TABLE query (opaqueTableQueryAt) at
+// toks[i] that is the right-hand side of a set operation: it follows an
+// unquoted UNION / INTERSECT / EXCEPT or their ALL / DISTINCT modifier
+// (`… UNION ALL TABLE db.t`), so no `(` precedes it.
+func opaqueSetOperandTableAt(toks []rawToken, i int) bool {
+	if i == 0 || !opaqueKeyword(toks[i-1]) {
+		return false
+	}
+	switch strings.ToUpper(toks[i-1].Text) {
+	case "UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT":
+		return opaqueTableQueryAt(toks, i)
+	}
+	return false
 }
 
 // opaqueTableQueryAt reports an unquoted TABLE at toks[i] that starts a
@@ -787,16 +803,33 @@ func opaqueCrossTableAction(segment []rawToken) bool {
 // …)` action, or a `PROJECTION name (SELECT …)` column-list item of a CREATE
 // VIEW: ClickHouse's projection grammar has no FROM clause, so its
 // SELECT reads only the table (or the view's storage) it belongs to and is
-// not a subquery.
+// not a subquery. The keywords must be unquoted and followed by the
+// projection's name and its `(`: a segment that merely starts with the word —
+// an ALTER … UPDATE assignment to a column named `projection` (`projection =
+// (SELECT …)`) — is ordinary text, whose every SELECT is a subquery.
 func opaqueProjectionBody(toks []rawToken) bool {
-	if len(toks) >= 2 && strings.EqualFold(toks[0].Text, "PROJECTION") {
-		return true // a CREATE VIEW column-list item (ViewColumnListRawTexts)
+	word := func(i int, w string) bool {
+		return i < len(toks) && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, w)
 	}
-	return len(toks) >= 3 && strings.EqualFold(toks[0].Text, "ADD") && strings.EqualFold(toks[1].Text, "PROJECTION")
+	i := 0
+	if word(i, "ADD") {
+		i++
+	}
+	if !word(i, "PROJECTION") {
+		return false
+	}
+	i++
+	if word(i, "IF") && word(i+1, "NOT") && word(i+2, "EXISTS") {
+		i += 3
+	}
+	return i+1 < len(toks) && rawTableNameTok(toks[i]) && toks[i+1].TokenType == "L_PAREN"
 }
 
 // opaqueProjectionIsUngoverned applies the subquery / table-operand rules to a
-// projection body, admitting exactly one SELECT keyword and no FROM / JOIN.
+// projection body, admitting exactly one SELECT keyword and no FROM / JOIN,
+// no set operation (UNION / INTERSECT / EXCEPT), no EXPLAIN and no TABLE
+// query at any position (opaqueTableQueryAt): each of them reads another
+// table without a FROM, as in OpaqueInsertQueryIsUngoverned.
 func opaqueProjectionIsUngoverned(toks []rawToken) bool {
 	selects := 0
 	for i, tok := range toks {
@@ -806,10 +839,13 @@ func opaqueProjectionIsUngoverned(toks []rawToken) bool {
 		if !opaqueKeyword(tok) {
 			continue
 		}
+		if opaqueTableQueryAt(toks, i) {
+			return true
+		}
 		switch strings.ToUpper(tok.Text) {
 		case "SELECT":
 			selects++
-		case "WITH", "FROM", "JOIN":
+		case "WITH", "FROM", "JOIN", "EXPLAIN", "UNION", "INTERSECT", "EXCEPT":
 			return true
 		}
 	}

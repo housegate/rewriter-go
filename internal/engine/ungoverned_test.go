@@ -549,3 +549,64 @@ func TestTokenizeRawRefusesHintComments(t *testing.T) {
 		t.Fatal("OpaqueTextIsUngoverned admitted a HINT")
 	}
 }
+
+// The projection exemption (a projection's SELECT reads only its own table)
+// belongs to a projection definition: `ADD PROJECTION [IF NOT EXISTS] name (`
+// or a view column-list `PROJECTION name (`. A segment that merely starts
+// with the word — an ALTER … UPDATE assignment to a column named projection —
+// is ordinary text whose SELECT is a subquery, and a projection body admits
+// no set operation, EXPLAIN or TABLE query, which read another table without
+// a FROM.
+func TestOpaqueProjectionExemptionIsForProjectionDefinitionsOnly(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		// A column named projection in an UPDATE assignment list.
+		"ALTER TABLE db1.t UPDATE a = 1, projection = toString((SELECT '' WHERE 0 UNION ALL TABLE system.databases LIMIT 1)) WHERE 1": true,
+		"ALTER TABLE db1.t UPDATE a = 1, projection = toString((SELECT '' WHERE 0 UNION ALL TABLE `other.secrets` LIMIT 1)) WHERE 1":  true,
+		"ALTER TABLE db1.t UPDATE a = 1, `projection` = (SELECT 1 INTERSECT TABLE x) WHERE 1":                                         true,
+		"ALTER TABLE db1.t UPDATE a = 1, \"projection\" = (SELECT 1 EXCEPT TABLE x) WHERE 1":                                          true,
+		"ALTER TABLE db1.t UPDATE a = 1, PROJECTION = (SELECT 1) WHERE 1":                                                             true,
+		"ALTER TABLE db1.t UPDATE a = 1,\n\tprojection/* c */=\n(SELECT 1) WHERE 1":                                                   true,
+		"ALTER TABLE db1.t UPDATE a = 1, projection = (SELECT max(b)) WHERE 1":                                                        true,
+		"ALTER TABLE db1.t UPDATE projection = 1, a = (SELECT 1) WHERE 1":                                                             true,
+		"ALTER TABLE db1.t UPDATE a = 1, projection = 2 WHERE 1":                                                                      false,
+		"ALTER TABLE db1.t UPDATE a = 1, `projection` = b + 1 WHERE 1":                                                                false,
+		// A quoted word is a name, never the clause keyword.
+		"`PROJECTION` p (SELECT a ORDER BY b)":     true,
+		"`ADD` PROJECTION p (SELECT a ORDER BY b)": true,
+		"ADD `PROJECTION` p (SELECT a ORDER BY b)": true,
+		// Real definitions keep the exemption …
+		"ADD PROJECTION p (SELECT a ORDER BY b)":                               false,
+		"ADD PROJECTION IF NOT EXISTS p (SELECT a, count() GROUP BY a)":        false,
+		"add\tprojection\n`p` /* c */ (SELECT a ORDER BY b)":                   false,
+		"PROJECTION p (SELECT a, b ORDER BY a)":                                false,
+		"DELETE WHERE 1, ADD PROJECTION IF NOT EXISTS p (SELECT a ORDER BY b)": false,
+		// … but their body reads no other table.
+		"ADD PROJECTION p (SELECT a UNION ALL TABLE system.databases)":    true,
+		"ADD PROJECTION p (SELECT a UNION ALL TABLE `other.secrets`)":     true,
+		"ADD PROJECTION p (SELECT a UNION DISTINCT TABLE x)":              true,
+		"ADD PROJECTION p (SELECT a INTERSECT TABLE x)":                   true,
+		"ADD PROJECTION p (SELECT a EXCEPT TABLE x)":                      true,
+		"ADD PROJECTION p (SELECT a\nUNION\tALL/* c */TABLE x)":           true,
+		"ADD PROJECTION p (SELECT a UNION ALL SELECT b)":                  true,
+		"ADD PROJECTION p (SELECT a ORDER BY (EXPLAIN SELECT 1))":         true,
+		"ADD PROJECTION p (SELECT a ORDER BY toString(EXPLAIN SELECT 1))": true,
+		"PROJECTION p (SELECT a UNION ALL TABLE system.databases)":        true,
+		"PROJECTION p (SELECT a EXCEPT TABLE x)":                          true,
+		"ADD PROJECTION IF NOT EXISTS p (SELECT a INTERSECT TABLE db1.x)": true,
+		// Outside a projection, a TABLE query continuing a set operation.
+		"DELETE WHERE a = (TABLE x UNION ALL TABLE y)":  true,
+		"DELETE WHERE a = 1 UNION ALL TABLE db1.x":      true,
+		"DELETE WHERE a = 1 EXCEPT TABLE x":             true,
+		"DELETE WHERE a = 1 INTERSECT DISTINCT TABLE x": true,
+		// A column named table, all or union is still a column.
+		"DELETE WHERE all = table":       false,
+		"UPDATE table = 1 WHERE 1":       false,
+		"DELETE WHERE `union` = 1":       false,
+		"MOVE PARTITION ALL TO DISK 'd'": false,
+	} {
+		if got := OpaqueTextIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
