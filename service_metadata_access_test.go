@@ -1259,3 +1259,41 @@ func TestStaticMetadataAccess_ValuelessSettingInSet(t *testing.T) {
 		}
 	}
 }
+
+// The inline data of `INSERT … (cols) SETTINGS … FORMAT <name> <data>` is
+// forwarded byte for byte, trailing whitespace included, like the data of an
+// INSERT … FORMAT without that list. What follows the format name is still
+// judged first: statement grammar there is refused, with or without
+// whitespace behind it.
+func TestInsertHeaderSettingsFormatDataIsKeptByteForByte(t *testing.T) {
+	svc := metadataService(t)
+	for _, header := range []string{"max_threads = 1", "final", "SQL_a.b = 1", "max_threads = 1, final"} {
+		for _, format := range []string{"CSV", "TabSeparated"} {
+			for _, data := range []string{"abc  ", "abc\t", "abc\r\n", "abc\n", "abc", "  a b\t\n\n", "1,2\n3,4 \n "} {
+				tail := "(a) SETTINGS " + header + " FORMAT " + format + "\n" + data
+				sql := "INSERT INTO Transfer " + tail
+				for _, req := range []*pb.RewriteSQLRequest{{Sql: sql}, {Sql: sql, RefuseMetadataAccess: true}, sentioRequest(sql, true), sentioRequest(sql, false)} {
+					want := sql
+					if len(req.GetOptions()) > 0 {
+						want = "INSERT INTO sentio_proc_1.event_transfer_1 " + tail
+					}
+					resp := rewriteReq(t, svc, req)
+					if resp.GetCode() != pb.RewriteCode_Success || resp.GetSqlAfterRewrite() != want {
+						t.Errorf("%q (%d options, flag %v): got %v %q, want %q", sql, len(req.GetOptions()), req.GetRefuseMetadataAccess(), resp.GetCode(), resp.GetSqlAfterRewrite(), want)
+					}
+				}
+			}
+		}
+		for _, tail := range []string{
+			" PARALLEL WITH SELECT 1", " PARALLEL WITH SELECT 1  ", "\nPARALLEL WITH SELECT 1\n", "\nPARALLEL WITH SELECT 1 \t\r\n",
+			" SETTINGS database = 'system'", "\nSETTINGS database = 'system'  \n",
+		} {
+			sql := "INSERT INTO Transfer (a) SETTINGS " + header + " FORMAT CSV" + tail
+			for _, req := range []*pb.RewriteSQLRequest{{Sql: sql}, {Sql: sql, RefuseMetadataAccess: true}, sentioRequest(sql, true), sentioRequest(sql, false)} {
+				if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
+					t.Errorf("%q (%d options, flag %v): got Success %q, want a refusal", sql, len(req.GetOptions()), req.GetRefuseMetadataAccess(), resp.GetSqlAfterRewrite())
+				}
+			}
+		}
+	}
+}

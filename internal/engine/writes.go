@@ -869,6 +869,27 @@ func GenerateInsert(e Engine, originalSQL string, rewritten AST) (string, error)
 	// select), so a token-only scan would false-splice and corrupt a normal
 	// INSERT…SELECT. VALUES (query=nil) and INSERT…SELECT (query=select) never gate in.
 	if !insertHasFormatClause(rewritten) {
+		// `INSERT … (cols) SETTINGS … FORMAT <name> <data>`: Polyglot keeps
+		// the text from SETTINGS on as one command text and trims it, so the
+		// data would lose its trailing whitespace. The data clause is the one
+		// opaqueInsertTextStart finds, the boundary every check of this shape
+		// uses; the original text from the SETTINGS keyword on is put back in
+		// place of the parser's copy, byte for byte. A copy that does not
+		// start with the original list and format name is refused.
+		toks, err := tokenizeRaw(e, originalSQL)
+		if err != nil {
+			return "", err
+		}
+		if start, end, ok := opaqueInsertTextStart(originalSQL, rewritten, toks); ok && end < len(originalSQL) {
+			text, _, err := OpaqueInsertQueryText(rewritten)
+			if err != nil {
+				return "", err
+			}
+			if text == "" || !strings.HasSuffix(prelude, text) || !strings.HasPrefix(text, originalSQL[start:end]) {
+				return "", fmt.Errorf("engine: INSERT data clause does not match its source text")
+			}
+			return prelude[:len(prelude)-len(text)] + originalSQL[start:], nil
+		}
 		return prelude, nil
 	}
 	tail, ok, err := insertFormatTail(e, originalSQL)
