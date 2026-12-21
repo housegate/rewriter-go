@@ -199,3 +199,41 @@ func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T)
 		refusedVerbatim(t, e, "static", opts, sql)
 	}
 }
+
+// SHOW COLUMNS / INDEX whose table or database does not reduce to a name is
+// refused: the verbatim echo is for a resolved system-database target only.
+func TestTableRef_ShowColumnsTargetThatIsNotANameIsRefused(t *testing.T) {
+	e := newEngine(t)
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"SHOW COLUMNS FROM db2.1",
+			"SHOW COLUMNS FROM db2.'t'",
+			"SHOW COLUMNS FROM db2.*",
+			"SHOW COLUMNS FROM phys.1",
+			"SHOW COLUMNS FROM hg_safe.1",
+			"SHOW COLUMNS FROM hg_safe.'db1__t'",
+			"SHOW COLUMNS FROM db1.1",
+			"SHOW COLUMNS FROM system.1",
+			"SHOW COLUMNS FROM 't'",
+			"SHOW COLUMNS FROM o FROM 'db2'",
+			"SHOW COLUMNS FROM db2.o FROM 'x'",
+			"SHOW FIELDS FROM db2.1",
+			"SHOW FULL COLUMNS FROM db2.1 LIKE 'a%'",
+			"SHOW INDEX FROM db2.1",
+			"SHOW INDEXES FROM db2.'t'",
+			"SHOW INDICES FROM 't'",
+			"SHOW KEYS FROM o IN 'db2'",
+		} {
+			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+		}
+		acceptedAs(t, e, mode, tablerefOpts(si), "SHOW COLUMNS FROM system.tables", "SHOW COLUMNS FROM system.tables")
+		acceptedAs(t, e, mode, tablerefOpts(si), "SHOW INDEX FROM tables FROM system", "SHOW INDEX FROM tables FROM system")
+	}
+	acceptedAs(t, e, "dynamic", tablerefOpts(false), "SHOW COLUMNS FROM db1.o", "SHOW COLUMNS FROM phys.`db1.o`")
+	// The qualifier of an unreadable table is still judged by the database policies.
+	resp, err := doRewrite(e, "SHOW COLUMNS FROM phys.1", tablerefOpts(false))
+	if err != nil || resp.GetMessage() != "protected database phys is not addressable" {
+		t.Errorf("got %v %q, want the protected-database refusal", err, resp.GetMessage())
+	}
+}

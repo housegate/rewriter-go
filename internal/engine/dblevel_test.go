@@ -360,3 +360,45 @@ func TestAfterLikeClause(t *testing.T) {
 		}
 	}
 }
+
+// A `db.<table>` target keeps its database even when the table half does not
+// reduce to a name: the qualifier is what the database policies read, and
+// the unresolved table is what the handler refuses.
+func TestParseDBLevel_columnsFamilyKeepsTheQualifierOfAnUnreadableTable(t *testing.T) {
+	e := newTestEngine(t)
+	for _, sql := range []string{
+		"SHOW COLUMNS FROM hg_safe.1",
+		"SHOW COLUMNS FROM hg_safe.'t'",
+		"SHOW COLUMNS FROM hg_safe.*",
+		"SHOW FIELDS FROM `hg_safe`.1",
+		"SHOW INDEX FROM hg_safe.1",
+		"SHOW INDEXES IN hg_safe.'t'",
+		"SHOW INDICES FROM hg_safe.1 WHERE 1",
+		"SHOW KEYS FROM hg_safe.1 LIKE 'a%'",
+		"SHOW EXTENDED FULL COLUMNS FROM hg_safe.1",
+	} {
+		info, err := ParseDBLevel(e, sql)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		if !info.HasTableClause || info.ShowTableResolved {
+			t.Errorf("%s: table clause=%v resolved=%v, want an unresolved table clause", sql, info.HasTableClause, info.ShowTableResolved)
+		}
+		if !info.HasDBClause || !info.DBResolved || info.DB != "hg_safe" {
+			t.Errorf("%s: database clause=%v resolved=%v db=%q, want hg_safe", sql, info.HasDBClause, info.DBResolved, info.DB)
+		}
+	}
+	// An explicit database clause still wins over the qualifier, resolved or not.
+	for sql, wantDB := range map[string]string{
+		"SHOW COLUMNS FROM hg_safe.1 FROM other": "other",
+		"SHOW COLUMNS FROM hg_safe.1 FROM 'x'":   "",
+	} {
+		info, err := ParseDBLevel(e, sql)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		if !info.HasDBClause || info.DB != wantDB || info.DBResolved != (wantDB != "") || info.ShowTableResolved {
+			t.Errorf("%s: got clause=%v db=%q resolved=%v table resolved=%v", sql, info.HasDBClause, info.DB, info.DBResolved, info.ShowTableResolved)
+		}
+	}
+}
