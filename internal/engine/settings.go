@@ -349,8 +349,12 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 // map, a heredoc or a DEFAULT value in front of it changes nothing. The list
 // ends structurally: at the keyword that ends the clause (settingsListEnd),
 // at a bracket that closes below the list's depth, at a semicolon or at the
-// end of the text. A comma right after the keyword is no list at all, which
-// is what follows a column named settings in a select list.
+// end of the text.
+//
+// Whether the token opens a list at all is read from what directly follows
+// it (see below): measured on the server, a list's first item is a bare or
+// quoted name, optionally dotted, followed by `=` (or `==`) or, for a
+// value-less name, by a comma or the end of the list.
 //
 // Only the refused names the server accepts bare are reported
 // (valuelessSettingRejected excludes the others). Those excluded names
@@ -359,10 +363,40 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 // queries (`GROUP BY settings ORDER BY …`, `FROM db.settings profile`); they
 // are refused in their `name =` form only.
 func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
-	if len(toks) > 0 && toks[0].TokenType == "COMMA" {
+	if len(toks) == 0 || !rawTableNameTok(toks[0]) {
+		return "", false // `settings,`, `settings[…]`, `settings.x`, `settings = 1`: an identifier
+	}
+	refused := func(i int) bool {
+		tok := toks[i]
+		return !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] &&
+			!(i+1 < len(toks) && toks[i+1].TokenType == "EQ")
+	}
+	// The first word is reported by itself: whatever follows a bare refused
+	// name (the end, FORMAT, UNION, AS, a comma), the list had that item.
+	if refused(0) {
+		return toks[0].Text, true
+	}
+	// Later items are read only when the text does start a list, which a
+	// real clause always does with a well-formed item: a name, any `.name`
+	// parts, and then `=`, or a comma after a value-less name. Anything else
+	// after the token — `AS alias`, `FROM t`, a second word — makes it a
+	// column, alias or table named settings, and nothing after it is a
+	// setting on its account. ASC and DESC, which follow such a column in an
+	// ORDER BY and are no settings (measured), do not start a list either.
+	j := 1
+	for j+1 < len(toks) && toks[j].TokenType == "DOT" && rawTableNameTok(toks[j+1]) {
+		j += 2
+	}
+	if j >= len(toks) {
 		return "", false
 	}
-	depth, item := 0, true
+	switch first := strings.ToUpper(toks[0].Text); {
+	case toks[j].TokenType == "EQ":
+	case toks[j].TokenType == "COMMA" && j == 1 && first != "ASC" && first != "DESC":
+	default:
+		return "", false
+	}
+	depth, item := 0, false
 	for i, tok := range toks {
 		switch {
 		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
@@ -379,8 +413,7 @@ func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
 			return "", false
 		case item:
 			item = false
-			assigned := i+1 < len(toks) && toks[i+1].TokenType == "EQ"
-			if !assigned && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
+			if refused(i) {
 				return tok.Text, true
 			}
 		}

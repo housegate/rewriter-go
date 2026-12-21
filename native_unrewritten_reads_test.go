@@ -547,6 +547,13 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a AS settings, database FROM db1.o", "")
 		// Ordinary words that are also names of refused, non-Bool settings.
 		for _, sql := range []string{
+			"SELECT settings AS cfg, user_dialect FROM db1.o",
+			"SELECT settings['lang'], user_dialect FROM db1.o",
+			"SELECT settings AS cfg, enable_streaming_queries FROM db1.o",
+			"SELECT t.settings, user_dialect FROM db1.o AS t",
+			"SELECT a AS settings FROM db1.o ORDER BY a, enable_streaming_queries",
+			"SELECT a FROM db1.o ORDER BY settings DESC, user_dialect",
+			"SELECT a FROM db1.o WHERE settings IN (1, 2) ORDER BY a, user_dialect",
 			"SELECT settings, count() FROM db1.o GROUP BY settings ORDER BY settings",
 			"SELECT settings FROM db1.settings profile",
 			"SELECT settings FROM db1.o ORDER BY settings",

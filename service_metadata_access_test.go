@@ -943,6 +943,16 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT a FROM Transfer SETTINGS SQL_a.b = 1, max_threads = 1",
 		"SELECT a FROM Transfer SETTINGS http_response_headers = {'t': 'enable_streaming_queries'}",
 		"SELECT settings, enable_streaming_queries FROM Transfer",
+		// A column or alias named settings, with a column spelled like a
+		// refused setting family later in the statement.
+		"SELECT settings AS cfg, user_dialect FROM Transfer",
+		"SELECT settings['lang'], user_dialect FROM Transfer",
+		"SELECT settings AS cfg, enable_streaming_queries FROM Transfer",
+		"SELECT settings.a, user_dialect FROM Transfer AS settings",
+		"SELECT t.settings, user_dialect FROM Transfer AS t",
+		"SELECT a AS settings FROM Transfer ORDER BY a, enable_streaming_queries",
+		"SELECT a FROM Transfer ORDER BY settings DESC, user_dialect",
+		"SELECT a FROM Transfer WHERE settings IN (1, 2) ORDER BY a, user_dialect",
 		// Ordinary words that are also names of refused, non-Bool settings.
 		"SELECT settings, count() FROM Transfer GROUP BY settings ORDER BY settings",
 		"SELECT settings FROM sentio_proc_1.settings profile",

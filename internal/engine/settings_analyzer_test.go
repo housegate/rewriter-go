@@ -89,6 +89,38 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		"INSERT INTO t SETTINGS SQL_a.b = 1, " + b + " FORMAT CSV\n1":                 b,
 		"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + b:            b,
 		"ALTER TABLE t DELETE WHERE a = 1 SETTINGS SQL_a.b = 1, " + b:                 b,
+		// Every first item the server was measured to accept opens the list.
+		"SELECT a FROM t SETTINGS \"max_threads\" = 1, " + b:                     b,
+		"SELECT a FROM t SETTINGS `max_threads` = 1, " + b:                       b,
+		"SELECT a FROM t SETTINGS `SQL_a`.`b` = 1, " + b:                         b,
+		"SELECT a FROM t SETTINGS SQL_a . b = 1, " + b:                           b,
+		"SELECT a FROM t SETTINGS /* c */ max_threads = 1, " + b:                 b,
+		"SELECT a FROM t SETTINGS\n-- c\nmax_threads = 1, " + b:                  b,
+		"SELECT a FROM t SETTINGS max_threads=1," + b:                            b,
+		"SELECT a FROM t SETTINGS max_threads == 1, " + b:                        b,
+		"SELECT a FROM t SETTINGS final, " + b:                                   b,
+		"SELECT a FROM t SETTINGS " + b + " UNION ALL SELECT 1":                  b,
+		"SELECT a FROM t SETTINGS " + b + " FORMAT TSV":                          b,
+		"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS " + b + " AS (SELECT 1)": b,
+		// A column, alias or table named settings is not followed by an item:
+		// nothing after it is a setting, whatever it is spelled like.
+		"SELECT settings AS cfg, user_dialect FROM t":                            "",
+		"SELECT settings['lang'], user_dialect FROM t":                           "",
+		"SELECT settings AS cfg, enable_streaming_queries FROM t":                "",
+		"SELECT settings.a, user_dialect FROM t":                                 "",
+		"SELECT t.settings, user_dialect FROM t":                                 "",
+		"SELECT a AS settings FROM t ORDER BY a, enable_streaming_queries":       "",
+		"SELECT a FROM t ORDER BY settings DESC, user_dialect":                   "",
+		"SELECT a FROM t ORDER BY settings ASC, enable_streaming_queries":        "",
+		"SELECT settings = 1, user_dialect FROM t":                               "",
+		"SELECT settings + 1 AS s, user_dialect FROM t":                          "",
+		"SELECT a FROM t WHERE settings IN (1, 2) ORDER BY a, user_dialect":      "",
+		"SELECT a FROM t GROUP BY settings WITH TOTALS ORDER BY a, user_dialect": "",
+		"SELECT count(settings), user_dialect FROM t":                            "",
+		// Deliberately refused: a table named settings with an alias and a
+		// comma reads as the start of a list, and the next table or column
+		// is spelled like a refused setting.
+		"SELECT a FROM settings s, user_dialect": "user_dialect",
 		// A name inside a value's brackets is not in item position.
 		"SELECT a FROM t SETTINGS http_response_headers = {'t': 'enable_streaming_queries'}": "",
 		"SELECT a FROM t SETTINGS x = f(1, enable_streaming_queries)":                        "",
