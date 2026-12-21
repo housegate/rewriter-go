@@ -315,9 +315,11 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 // ALTER / DROP / SHOW / MOVE: there the keyword names an object kind. The
 // second test is not anchored to the statement's header; a `SETTINGS PROFILE`
 // further on in such a statement is exempt too, which the server's profile
-// grammar makes harmless today (measured: it rejects a bare name there with
-// a syntax error). A column or alias spelled like one of those verbs in
-// front of a real SETTINGS clause exempts nothing.
+// grammar makes harmless today (measured: a bare name after `SETTINGS PROFILE
+// 'p',` is read as another profile's name, which does not exist, and after
+// an assignment it is a syntax error; no setting is applied either way). A
+// column or alias spelled like one of those verbs in front of a real
+// SETTINGS clause exempts nothing.
 func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 	if showSettingsKeyword(toks, i) {
 		return false
@@ -342,83 +344,100 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 // list (measured: a query, a subquery, each arm of a set operation, an INSERT
 // header, a CREATE TABLE, SET; 25.8 accepts it nowhere).
 //
-// The rule does not read the list's items. A refused name is reported
-// whenever it stands in item position — first in the list, or directly after
-// a comma at the list's own bracket depth — and is not followed by `=`,
-// whatever the other items look like: a dotted custom name (`SQL_a.b = 1`), a
-// map, a heredoc or a DEFAULT value in front of it changes nothing. The list
-// ends structurally: at the keyword that ends the clause (settingsListEnd),
-// at a bracket that closes below the list's depth, at a semicolon or at the
-// end of the text.
+// The walk reads the list item by item, with an item grammar that is a
+// superset of what the server was measured to accept, and stops at the first
+// thing that is not such an item. Stopping is safe in both directions: the
+// server answers a syntax error there, so nothing behind it is applied, and
+// text that is no list at all — what follows a column, alias or table named
+// settings — ends the walk at once. An item is
 //
-// Whether the token opens a list at all is read from what directly follows
-// it (see below): measured on the server, a list's first item is a bare or
-// quoted name, optionally dotted, followed by `=` (or `==`) or, for a
-// value-less name, by a comma or the end of the list.
+//   - a name: a bare word or a quoted identifier, with any `.name` parts;
+//   - then nothing (a value-less item), or `=` / `==` and one value: an
+//     optional sign and one literal or word (a number in any spelling, a
+//     string, a heredoc, DEFAULT, true, …), or one balanced `{…}` group (a
+//     map, a typed parameter);
+//   - followed by a comma, after which the next item is read, or by the end
+//     of the list (settingsItemEnds).
 //
-// Only the refused names the server accepts bare are reported
-// (valuelessSettingRejected excludes the others). Those excluded names
-// include ordinary words — order, sort, select, filter, format, database,
-// profile — which follow a column, alias or table named settings in ordinary
-// queries (`GROUP BY settings ORDER BY …`, `FROM db.settings profile`); they
-// are refused in their `name =` form only.
+// A refused name the server accepts bare (valuelessSettingRejected excludes
+// the others) is reported when it is itself a complete value-less item.
+// ASC and DESC, which follow a column named settings in an ORDER BY and are
+// no settings (measured), start no list.
 func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
-	if len(toks) == 0 || !rawTableNameTok(toks[0]) {
-		return "", false // `settings,`, `settings[…]`, `settings.x`, `settings = 1`: an identifier
-	}
-	refused := func(i int) bool {
-		tok := toks[i]
-		return !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] &&
-			!(i+1 < len(toks) && toks[i+1].TokenType == "EQ")
-	}
-	// The first word is reported by itself: whatever follows a bare refused
-	// name (the end, FORMAT, UNION, AS, a comma), the list had that item.
-	if refused(0) {
-		return toks[0].Text, true
-	}
-	// Later items are read only when the text does start a list, which a
-	// real clause always does with a well-formed item: a name, any `.name`
-	// parts, and then `=`, or a comma after a value-less name. Anything else
-	// after the token — `AS alias`, `FROM t`, a second word — makes it a
-	// column, alias or table named settings, and nothing after it is a
-	// setting on its account. ASC and DESC, which follow such a column in an
-	// ORDER BY and are no settings (measured), do not start a list either.
-	j := 1
-	for j+1 < len(toks) && toks[j].TokenType == "DOT" && rawTableNameTok(toks[j+1]) {
-		j += 2
-	}
-	if j >= len(toks) {
-		return "", false
-	}
-	switch first := strings.ToUpper(toks[0].Text); {
-	case toks[j].TokenType == "EQ":
-	case toks[j].TokenType == "COMMA" && j == 1 && first != "ASC" && first != "DESC":
-	default:
-		return "", false
-	}
-	depth, item := 0, false
-	for i, tok := range toks {
-		switch {
-		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
-			depth++
-			item = false
-		case isClosingBracket(tok.TokenType):
-			if depth--; depth < 0 {
+	for i := 0; i < len(toks) && rawTableNameTok(toks[i]); {
+		first := i
+		for i++; i+1 < len(toks) && toks[i].TokenType == "DOT" && rawTableNameTok(toks[i+1]); {
+			i += 2
+		}
+		if i < len(toks) && toks[i].TokenType == "EQ" {
+			i++
+			if i < len(toks) && (toks[i].TokenType == "DASH" || toks[i].TokenType == "PLUS") {
+				i++
+			}
+			switch {
+			case i >= len(toks):
+				return "", false
+			case toks[i].TokenType == "L_BRACE":
+				end, ok := balancedTokenGroupEnd(toks, i, "L_BRACE", "R_BRACE")
+				if !ok {
+					return "", false
+				}
+				i = end
+			case strings.HasSuffix(toks[i].TokenType, "NUMBER"), strings.HasSuffix(toks[i].TokenType, "STRING"), rawTableNameTok(toks[i]):
+				i++
+			default:
 				return "", false
 			}
-		case depth != 0:
-		case tok.TokenType == "COMMA":
-			item = true
-		case tok.TokenType == "SEMICOLON" || settingsListEnd(tok):
-			return "", false
-		case item:
-			item = false
-			if refused(i) {
+			if !settingsItemEnds(toks, i) {
+				return "", false
+			}
+		} else {
+			tok := toks[first]
+			word := strings.ToUpper(tok.Text)
+			if !settingsItemEnds(toks, i) || first == 0 && (word == "ASC" || word == "DESC") {
+				return "", false
+			}
+			if i == first+1 && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
 				return tok.Text, true
 			}
 		}
+		if i >= len(toks) || toks[i].TokenType != "COMMA" {
+			return "", false
+		}
+		i++
 	}
 	return "", false
+}
+
+// settingsItemEnds reports whether toks[i] can directly follow an item of a
+// settings list: a comma, or the end of the list. Measured on ClickHouse
+// 26.8.37.168 after a bare last item: the end of the text, `;`, a closing
+// bracket (a subquery's clause), FORMAT, UNION / INTERSECT / EXCEPT, INTO
+// OUTFILE, PARALLEL WITH, another SETTINGS clause, the SELECT / WITH / VALUES
+// or parenthesised query of an INSERT, and the COMMENT / AS / EMPTY AS of a
+// CREATE TABLE. LIMIT, ORDER BY, WINDOW and a storage clause are syntax
+// errors there.
+func settingsItemEnds(toks []rawToken, i int) bool {
+	if i >= len(toks) {
+		return true
+	}
+	tok := toks[i]
+	switch tok.TokenType {
+	case "COMMA", "SEMICOLON", "L_PAREN":
+		return true
+	}
+	if isClosingBracket(tok.TokenType) {
+		return true
+	}
+	if !opaqueKeyword(tok) {
+		return false
+	}
+	switch strings.ToUpper(tok.Text) {
+	case "FORMAT", "UNION", "INTERSECT", "EXCEPT", "INTO", "PARALLEL", "SETTINGS",
+		"SELECT", "WITH", "VALUES", "COMMENT", "AS", "EMPTY":
+		return true
+	}
+	return false
 }
 
 // valuelessSettingRejected lists the refused settings ClickHouse 26.8.37.168

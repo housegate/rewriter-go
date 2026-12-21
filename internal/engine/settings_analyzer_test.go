@@ -1,6 +1,9 @@
 package engine
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The analyzer switch passes only with a true literal (user ruling
 // 2026-10-01): the closed spelling list is compared on the raw lexeme.
@@ -72,16 +75,19 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1, " + b:                                                                   b,
 		// Items the walk does not read do not end it: every shape the server
 		// was measured to accept in front of a bare name.
-		"SELECT a FROM t SETTINGS SQL_a.b = 1, " + b:                                  b,
-		"SELECT a FROM t SETTINGS SQL_a.b.c = 1, " + b:                                b,
-		"SELECT a FROM t SETTINGS SQL_a.`b` = 1, " + b:                                b,
-		"SELECT a FROM t SETTINGS `SQL_a`.b = 1, " + b:                                b,
-		"SELECT a FROM t SETTINGS http_response_headers = {'a': 'b'}, " + b:           b,
-		"SELECT a FROM t SETTINGS max_threads = DEFAULT, " + b:                        b,
-		"SELECT a FROM t SETTINGS max_threads = 0x2, " + b:                            b,
-		"SELECT a FROM t SETTINGS log_comment = $$hi$$, " + b:                         b,
-		"SELECT a FROM t SETTINGS max_threads = -1, " + b:                             b,
-		"SELECT a FROM t SETTINGS x = f(1, 2), y = [1, 2], " + b:                      b,
+		"SELECT a FROM t SETTINGS SQL_a.b = 1, " + b:                        b,
+		"SELECT a FROM t SETTINGS SQL_a.b.c = 1, " + b:                      b,
+		"SELECT a FROM t SETTINGS SQL_a.`b` = 1, " + b:                      b,
+		"SELECT a FROM t SETTINGS `SQL_a`.b = 1, " + b:                      b,
+		"SELECT a FROM t SETTINGS http_response_headers = {'a': 'b'}, " + b: b,
+		"SELECT a FROM t SETTINGS max_threads = DEFAULT, " + b:              b,
+		"SELECT a FROM t SETTINGS max_threads = 0x2, " + b:                  b,
+		"SELECT a FROM t SETTINGS log_comment = $$hi$$, " + b:               b,
+		"SELECT a FROM t SETTINGS max_threads = -1, " + b:                   b,
+		// A value the server rejects (a call, an array) ends the walk: the
+		// statement is a syntax error there, so nothing after it is applied.
+		"SELECT a FROM t SETTINGS x = f(1, 2), " + b:                                  "",
+		"SELECT a FROM t SETTINGS y = [1, 2], " + b:                                   "",
 		"SELECT a FROM t SETTINGS " + b + ", SQL_a.b = 1":                             b,
 		"SELECT a FROM t SETTINGS SQL_a.b = 1, max_threads = 1, " + b + " FORMAT CSV": b,
 		"SET SQL_a.b = 1, " + b:                                                       "",
@@ -117,10 +123,24 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		"SELECT a FROM t WHERE settings IN (1, 2) ORDER BY a, user_dialect":      "",
 		"SELECT a FROM t GROUP BY settings WITH TOTALS ORDER BY a, user_dialect": "",
 		"SELECT count(settings), user_dialect FROM t":                            "",
-		// Deliberately refused: a table named settings with an alias and a
-		// comma reads as the start of a list, and the next table or column
-		// is spelled like a refused setting.
-		"SELECT a FROM settings s, user_dialect": "user_dialect",
+		// A complete column definition or expression between the token and
+		// the name is no item, so the walk ends before the name.
+		"CREATE TABLE n (settings UInt8, a UInt8, user_dialect UInt8) ENGINE = Memory":           "",
+		"CREATE TABLE n (settings UInt8, a UInt8, dynamic_disk_allow_x UInt8) ENGINE = Memory":   "",
+		"CREATE TABLE n (settings UInt8, enable_streaming_queries UInt8) ENGINE = Memory":        "",
+		"SELECT CAST((1,2,3) AS Tuple(settings UInt8, a UInt8, user_dialect UInt8))":             "",
+		"SELECT CAST((1,2,3) AS Tuple(settings UInt8, a UInt8, enable_streaming_queries UInt8))": "",
+		"SELECT settings cfg, a + 1, user_dialect FROM t":                                        "",
+		"SELECT settings cfg, a + 1, enable_streaming_queries FROM t":                            "",
+		"SELECT settings, a, user_dialect FROM t":                                                "",
+		"SELECT settings s, a, user_dialect FROM t":                                              "",
+		"SELECT settings cfg, f(a), user_dialect FROM t":                                         "",
+		// Deliberately refused: after a table or column named settings, a
+		// run of bare names (or `name = literal` pairs) separated by commas
+		// reads exactly like a settings list, and it ends in a name spelled
+		// like a refused setting that stands last in its clause.
+		"SELECT a FROM settings s, user_dialect":                 "user_dialect",
+		"SELECT a FROM settings s, t2, enable_streaming_queries": "enable_streaming_queries",
 		// A name inside a value's brackets is not in item position.
 		"SELECT a FROM t SETTINGS http_response_headers = {'t': 'enable_streaming_queries'}": "",
 		"SELECT a FROM t SETTINGS x = f(1, enable_streaming_queries)":                        "",
@@ -165,6 +185,89 @@ func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
 		name, hit := SettingsBackstop(e, sql)
 		if hit != (want != "") || name != want {
 			t.Errorf("SettingsBackstop(%q) = %q, %v; want %q", sql, name, hit, want)
+		}
+	}
+}
+
+// The guard against a walk that reads less than the server does: every item
+// shape measured as accepted by ClickHouse 26.8.37.168 in a settings list
+// must be an item to the walk, in first position and after another item, so
+// that a bare refused name behind it is found.
+func TestValuelessWalkReadsEveryItemTheServerAccepts(t *testing.T) {
+	e := newTestEngine(t)
+	const b = "enable_streaming_queries"
+	items := []string{
+		"max_threads = 1",
+		"max_threads=1",
+		"max_threads == 1",
+		"max_threads = -1",
+		"max_threads = 0x2",
+		"max_threads = DEFAULT",
+		"max_threads = 1.5e3",
+		"log_comment = 'a'",
+		"log_comment = $$hi$$",
+		"final",
+		"`max_threads` = 1",
+		"\"max_threads\" = 1",
+		"SQL_x = 1",
+		"SQL_a.b = 1",
+		"SQL_a.b.c = 1",
+		"SQL_a.`b` = 1",
+		"`SQL_a`.b = 1",
+		"`SQL_a`.`b` = 1",
+		"SQL_a . b = 1",
+		"/* c */ max_threads = 1 /* c */",
+		"\n-- c\nmax_threads = 1",
+		"http_response_headers = {'a': 'b'}",
+		"http_response_headers = {'a': 'b', 'c': 'd'}",
+		"max_threads = {n:UInt64}",
+		"use_query_cache = true",
+		"log_comment = default",
+		// A clause keyword as a part of a dotted name is a name part.
+		"SQL_a.values = 1",
+		"SQL_a.with = 1",
+		"SQL_a.select.b = 1",
+		"SQL_a.format.b = 1",
+		"SQL_a.from = 1",
+		"SQL_a.where = 1",
+		"SQL_a.settings = 1",
+		"SQL_a.union = 1",
+		"SQL_a.as = 1",
+		"SQL_a.`x y` = 1",
+		"SQL_a.1b = 1",
+		"SQL_format = 1",
+		// Values.
+		"SQL_x = DEFAULT",
+		"SQL_x = NULL",
+		"SQL_x = +1",
+		"SQL_x = 1.5",
+		"SQL_x = inf",
+		"SQL_x = -inf",
+		"SQL_x = x'41'",
+		"SQL_x = true",
+	}
+	for _, item := range items {
+		for _, sql := range []string{
+			"SELECT a FROM t SETTINGS " + item + ", " + b,
+			"SELECT a FROM t SETTINGS max_block_size = 1, " + item + ", " + b,
+			"SELECT a FROM t SETTINGS " + item + ", " + b + " FORMAT TSV",
+			"INSERT INTO t (a) SETTINGS " + item + ", " + b + " VALUES (1)",
+		} {
+			if name, hit := SettingsBackstop(e, sql); !hit || name != b {
+				t.Errorf("SettingsBackstop(%q) = %q, %v; want %q", sql, name, hit, b)
+			}
+		}
+	}
+	// What may follow a bare last item, as measured.
+	for _, tail := range []string{"", ";", " FORMAT TSV", " UNION ALL SELECT 1", " INTERSECT SELECT 1", " EXCEPT SELECT 1",
+		" INTO OUTFILE 'x'", " PARALLEL WITH SELECT 1", " SETTINGS max_threads = 1", ") AS s", " SELECT 1", " WITH 1 AS x SELECT x",
+		" VALUES (1)", " (SELECT 1)", " COMMENT 'x'", " AS SELECT 1", " AS (SELECT 1)", " EMPTY AS SELECT 1"} {
+		sql := "X SETTINGS max_threads = 1, " + b + tail
+		if strings.HasPrefix(tail, ")") {
+			sql = "SELECT * FROM (SELECT 1 SETTINGS max_threads = 1, " + b + tail
+		}
+		if name, hit := SettingsBackstop(e, sql); !hit || name != b {
+			t.Errorf("SettingsBackstop(%q) = %q, %v; want %q", sql, name, hit, b)
 		}
 	}
 }

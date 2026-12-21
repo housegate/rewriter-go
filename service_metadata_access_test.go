@@ -926,6 +926,26 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			}
 		}
 	}
+	// A clause keyword that is a part of a dotted setting name is a name
+	// part, not the end of the list.
+	for _, sql := range []string{
+		"SELECT a FROM Transfer SETTINGS SQL_a.values = 1, s3_allow_server_credentials_in_user_queries",
+		"SELECT a FROM Transfer SETTINGS SQL_a.with = 1, enable_streaming_queries",
+		"SELECT a FROM Transfer SETTINGS SQL_a.select.b = 1, " + b,
+		"SELECT a FROM Transfer SETTINGS SQL_a.format.b = 1, enable_global_with_statement",
+		"SET SQL_a.values = 1, s3_allow_server_credentials_in_user_queries",
+		"SET SQL_a.format.b = 1, enable_streaming_queries",
+		"INSERT INTO Transfer SELECT a FROM Transfer SETTINGS SQL_a.values = 1, " + b,
+		"INSERT INTO Transfer (a) SETTINGS SQL_a.values = 1, " + b + " VALUES (1)",
+		"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT a FROM Transfer SETTINGS SQL_a.values = 1, " + b,
+		"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS SQL_a.values = 1, " + b,
+	} {
+		for _, req := range []*pb.RewriteSQLRequest{bare(sql), sentioRequest(sql, true)} {
+			if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
+				t.Errorf("%q (%d options): got Success %q, want a refusal", sql, len(req.GetOptions()), resp.GetSqlAfterRewrite())
+			}
+		}
+	}
 	// The SETTINGS keyword of a profile statement, and a column or alias
 	// named settings, open no list.
 	for _, sql := range []string{
@@ -943,6 +963,20 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT a FROM Transfer SETTINGS SQL_a.b = 1, max_threads = 1",
 		"SELECT a FROM Transfer SETTINGS http_response_headers = {'t': 'enable_streaming_queries'}",
 		"SELECT settings, enable_streaming_queries FROM Transfer",
+		"SELECT id, sql_dialect FROM sentio_proc_1.settings ORDER BY id, sql_dialect",
+		"SELECT a FROM Transfer WHERE settings['lang'] = 'en' GROUP BY a, sql_dialect",
+		"CREATE TABLE x1 (settings Map(String, String), sql_dialect String) ENGINE = MergeTree ORDER BY tuple()",
+		"CREATE TABLE x2 (settings String DEFAULT '', sql_dialect String) ENGINE = MergeTree ORDER BY settings",
+		"CREATE TABLE x3 (settings LowCardinality(String), enable_streaming_queries UInt8) ENGINE = MergeTree ORDER BY settings",
+		// A column definition or an expression between a column named
+		// settings and a name spelled like a refused setting.
+		"CREATE TABLE n (settings UInt8, a UInt8, user_dialect UInt8) ENGINE = Memory",
+		"CREATE TABLE n (settings UInt8, a UInt8, dynamic_disk_allow_x UInt8) ENGINE = Memory",
+		"CREATE TABLE n (settings UInt8, enable_streaming_queries UInt8) ENGINE = Memory",
+		"SELECT CAST((1,2,3) AS Tuple(settings UInt8, a UInt8, user_dialect UInt8))",
+		"SELECT settings cfg, a + 1, user_dialect FROM Transfer",
+		"SELECT settings cfg, a + 1, enable_streaming_queries FROM Transfer",
+		"SELECT settings, a, user_dialect FROM Transfer",
 		// A column or alias named settings, with a column spelled like a
 		// refused setting family later in the statement.
 		"SELECT settings AS cfg, user_dialect FROM Transfer",

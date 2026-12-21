@@ -536,6 +536,11 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"CREATE TABLE db1.n (a UInt8) ENGINE = StripeLog SETTINGS SQL_a.b.c = 1, " + s3,
 			"CREATE TABLE db1.n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + s3 + " AS (SELECT a FROM db1.o)",
 			"SELECT a FROM db1.o SETTINGS SQL_a.b = 1, " + s3,
+			// A clause keyword as a part of the dotted name.
+			"CREATE TABLE db1.n (a UInt8) ENGINE = TinyLog SETTINGS SQL_a.values = 1, " + s3,
+			"CREATE TABLE db1.n (a UInt8) ENGINE = Log SETTINGS SQL_a.format.b = 1, " + s3,
+			"CREATE TABLE db1.n (a UInt8) ENGINE = StripeLog SETTINGS SQL_a.union.b = 1, " + s3,
+			"SELECT a FROM db1.o SETTINGS SQL_a.with = 1, " + s3,
 		} {
 			resp, err := doRewrite(e, sql, tablerefOpts(si))
 			if err != nil || resp.GetCode() == pb.RewriteCode_Success {
@@ -547,6 +552,18 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a AS settings, database FROM db1.o", "")
 		// Ordinary words that are also names of refused, non-Bool settings.
 		for _, sql := range []string{
+			"SELECT id, sql_dialect FROM db1.settings ORDER BY id, sql_dialect",
+			"SELECT a FROM db1.o WHERE settings['lang'] = 'en' GROUP BY a, sql_dialect",
+			"CREATE TABLE db1.x1 (settings Map(String, String), sql_dialect String) ENGINE = MergeTree ORDER BY tuple()",
+			"CREATE TABLE db1.x2 (settings String DEFAULT '', sql_dialect String) ENGINE = MergeTree ORDER BY settings",
+			"CREATE TABLE db1.x3 (settings LowCardinality(String), enable_streaming_queries UInt8) ENGINE = MergeTree ORDER BY settings",
+			"CREATE TABLE db1.n (settings UInt8, a UInt8, user_dialect UInt8) ENGINE = Memory",
+			"CREATE TABLE db1.n (settings UInt8, a UInt8, dynamic_disk_allow_x UInt8) ENGINE = Memory",
+			"CREATE TABLE db1.n (settings UInt8, enable_streaming_queries UInt8) ENGINE = Memory",
+			"SELECT CAST((1,2,3) AS Tuple(settings UInt8, a UInt8, user_dialect UInt8))",
+			"SELECT settings cfg, a + 1, user_dialect FROM db1.o",
+			"SELECT settings cfg, a + 1, enable_streaming_queries FROM db1.o",
+			"SELECT settings, a, user_dialect FROM db1.o",
 			"SELECT settings AS cfg, user_dialect FROM db1.o",
 			"SELECT settings['lang'], user_dialect FROM db1.o",
 			"SELECT settings AS cfg, enable_streaming_queries FROM db1.o",
@@ -568,5 +585,15 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 	}
 	for _, sql := range []string{"SHOW SETTINGS LIKE 'max%'", "SHOW CHANGED SETTINGS", "SHOW CHANGED SETTINGS LIKE 'a%'"} {
 		acceptedAs(t, e, "dynamic", tablerefOpts(false), sql, "")
+	}
+	// Static mode and no rewrite at all do not apply the setting rules.
+	for _, opts := range [][]*pb.RewriteOption{staticTableMapOpts(map[string]string{"db1.o": "p_o"}), nil} {
+		for _, sql := range []string{
+			"CREATE TABLE db1.n (settings UInt8, a UInt8, user_dialect UInt8) ENGINE = Memory",
+			"SELECT CAST((1,2,3) AS Tuple(settings UInt8, a UInt8, user_dialect UInt8))",
+			"SELECT settings cfg, a + 1, user_dialect FROM db1.o",
+		} {
+			acceptedAs(t, e, "static or no rewrite", opts, sql, "")
+		}
 	}
 }
