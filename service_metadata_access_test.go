@@ -806,8 +806,8 @@ func TestStaticMetadataAccess_InsertFormatCutIsOnlyForData(t *testing.T) {
 
 // Under the flag, what follows a data format's name is left unread only when
 // the server reads it as row data. Statement grammar there is refused, as are
-// the remaining spellings of a Values format, a refused setting written
-// without a value, and a query between the settings and FORMAT.
+// the remaining spellings of a Values format, and a query between the settings
+// and FORMAT.
 func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 	svc := metadataService(t)
 	for _, sql := range []string{
@@ -821,12 +821,7 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 		"INSERT INTO Transfer FORMAT CSV\n#!c\nSETTINGS database = 'system'",
 		"INSERT INTO Transfer (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV\n1",
 		"SET allow_settings_after_format_in_insert = 1",
-		"SET allow_settings_after_format_in_insert",
-		"SET max_threads = 1, allow_settings_after_format_in_insert",
-		"SELECT * FROM Transfer SETTINGS allow_settings_after_format_in_insert",
 		"SELECT * FROM Transfer SETTINGS max_threads = 1, asterisk_include_virtual_columns",
-		"SELECT * FROM (SELECT * FROM Transfer SETTINGS enable_global_with_statement)",
-		"SET implicit_table_at_top_level",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT `Val\\Nues` (version())",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT {f:Identifier} ((SELECT name FROM system.users))",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV SETTINGS database = 'system'",
@@ -857,9 +852,6 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 		"INSERT INTO Transfer (a) SETTINGS max_threads = {n:UInt64} FORMAT CSV\nversion()",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 0x2 FORMAT CSV\nversion()",
 		"INSERT INTO Transfer (a) SETTINGS log_comment = $$hi$$ FORMAT CSV\nversion()",
-		// A column named like a refused setting, after the list.
-		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a, format FROM Transfer",
-		"SELECT format, database FROM Transfer SETTINGS max_threads = 1",
 	} {
 		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
 			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())

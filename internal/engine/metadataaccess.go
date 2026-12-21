@@ -474,7 +474,7 @@ func metadataSettingAssigned(e Engine, sql string) bool {
 	if err != nil || len(toks) == 0 || !opaqueKeyword(toks[0]) || !strings.EqualFold(toks[0].Text, "SET") {
 		return false
 	}
-	_, hit := refusedSettingAssigned(toks[1:], true)
+	_, hit := refusedSettingAssigned(toks[1:])
 	return hit
 }
 

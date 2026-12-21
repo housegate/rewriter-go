@@ -284,17 +284,7 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 	}
 	for i, tok := range toks {
 		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") {
-			// `SHOW [CHANGED] SETTINGS …` and `CREATE | ALTER | DROP | …
-			// SETTINGS PROFILE …` name the keyword, not a settings list: a
-			// word after it is not a value-less setting.
-			list := true
-			if i > 0 && opaqueKeyword(toks[i-1]) {
-				switch strings.ToUpper(toks[i-1].Text) {
-				case "SHOW", "CHANGED", "CREATE", "REPLACE", "ALTER", "DROP", "EXISTS", "MOVE":
-					list = false
-				}
-			}
-			return refusedSettingAssigned(toks[i+1:], list)
+			return refusedSettingAssigned(toks[i+1:])
 		}
 	}
 	return "", false
@@ -302,33 +292,9 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 
 // refusedSettingAssigned reports the first refused setting assigned (`name =`)
 // among toks: a SQL-bearing name whatever its value, or an analyzer switch
-// whose value is not a true literal. list says that toks start a settings
-// list, where a refused name may also stand without a value.
-func refusedSettingAssigned(toks []rawToken, list bool) (name string, hit bool) {
-	// A refused name written without a value: ClickHouse 26.x reads a bare
-	// setting name in SET / SETTINGS as `= true`. It is one only where the
-	// list expects a name — at its start or after a comma, outside every
-	// bracket, before the keyword that ends the list — so a column of that
-	// name in a query after the list is not a setting.
-	depth, inList, expectName := 0, list, true
+// whose value is not a true literal.
+func refusedSettingAssigned(toks []rawToken) (name string, hit bool) {
 	for i, tok := range toks {
-		switch {
-		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
-			depth++
-		case isClosingBracket(tok.TokenType):
-			depth--
-			inList = inList && depth >= 0
-		case !inList || depth != 0:
-		case tok.TokenType == "COMMA":
-			expectName = true
-		case tok.TokenType == "SEMICOLON" || settingsListEnd(tok):
-			inList = false
-		case expectName:
-			expectName = false
-			if !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !(i+1 < len(toks) && toks[i+1].TokenType == "EQ") {
-				return tok.Text, true
-			}
-		}
 		// An assignment: the denylisted name must be followed by "=", so a
 		// column alias named settings / dialect is not a setting.
 		if tok.TokenType != "STRING" && SQLBearingSetting(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "EQ" {

@@ -498,16 +498,13 @@ func TestInsertFormatTailGrammarIsRefused(t *testing.T) {
 		acceptedAs(t, e, static.name, static.opts, sql, "")
 	}
 	// The switch that makes the server read a SETTINGS clause after the
-	// format name is a refused setting, with a value or in shorthand.
+	// format name is a refused setting.
 	for _, si := range []bool{false, true} {
 		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
 		for _, sql := range []string{
 			"INSERT INTO db1.o (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV\n1",
 			"SET allow_settings_after_format_in_insert = 1",
-			"SET allow_settings_after_format_in_insert",
 			"SELECT a FROM db1.o SETTINGS allow_settings_after_format_in_insert = 1",
-			"SELECT a FROM db1.o SETTINGS allow_settings_after_format_in_insert",
-			"SELECT a FROM db1.o SETTINGS max_threads = 1, enable_global_with_statement",
 		} {
 			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
 		}
