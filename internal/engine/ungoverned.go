@@ -498,7 +498,7 @@ func OpaqueTextIsUngoverned(e Engine, text string) bool {
 				// only spelled `name` (`(WITH name AS x TABLE db.t)`) — WITH
 				// starts a query.
 				if depth == 0 && i+2 < len(segment) && opaqueKeyword(segment[i+1]) &&
-					strings.EqualFold(segment[i+1].Text, "NAME") && segment[i+2].TokenType == "STRING" {
+					strings.EqualFold(segment[i+1].Text, "NAME") && isStringLiteralToken(segment[i+2]) {
 					continue
 				}
 				return true
@@ -624,9 +624,10 @@ func tableOperatorWord(word string) bool {
 }
 
 // opaqueKeyword reports a token that can be SQL grammar: anything but a string
-// literal or a quoted identifier (whose text is data, not syntax).
+// literal, in any of its spellings (a heredoc `$$…$$` included), or a quoted
+// identifier (whose text is data, not syntax).
 func opaqueKeyword(tok rawToken) bool {
-	return tok.TokenType != "STRING" && tok.TokenType != "QUOTED_IDENTIFIER"
+	return !isStringLiteralToken(tok) && tok.TokenType != "QUOTED_IDENTIFIER"
 }
 
 func isCallableInName(tok rawToken) bool {
@@ -732,11 +733,11 @@ func opaqueInOperandRegion(toks []rawToken, i int) (region []rawToken, ok bool) 
 // literal, a comma, a sign or a bracket.
 func opaqueInLiteralToken(tok rawToken) bool {
 	switch tok.TokenType {
-	case "NUMBER", "STRING", "NULL", "TRUE", "FALSE", "COMMA", "DASH", "PLUS",
+	case "NUMBER", "NULL", "TRUE", "FALSE", "COMMA", "DASH", "PLUS",
 		"L_PAREN", "R_PAREN", "L_BRACKET", "R_BRACKET":
 		return true
 	}
-	return false
+	return isStringLiteralToken(tok)
 }
 
 // opaqueActionSegments splits a token stream into its top-level
@@ -1071,7 +1072,7 @@ func OpaqueInsertQueryIsUngoverned(e Engine, text string) bool {
 		if OpaqueInRefusedAt(toks, i) || opaqueParenQueryAt(toks, i) {
 			return true
 		}
-		if tok.TokenType != "STRING" && IsStringLookup(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "L_PAREN" {
+		if !isStringLiteralToken(tok) && IsStringLookup(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "L_PAREN" {
 			return true
 		}
 		if !opaqueKeyword(tok) {

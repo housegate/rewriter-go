@@ -651,3 +651,27 @@ func TestOpaqueTextRefusesSelectLessQueries(t *testing.T) {
 		}
 	}
 }
+
+// A heredoc `$$…$$` is a string literal: its text is data, not a keyword, an
+// IN operand made of heredocs is literal-only, and FREEZE's WITH NAME takes
+// one like any string.
+func TestOpaqueTextReadsHeredocsAsStrings(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"UPDATE s = $$union$$ WHERE 1":                   false,
+		"UPDATE s = ($$from$$) WHERE 1":                  false,
+		"UPDATE s = $t$ SELECT * FROM x $t$ WHERE 1":     false,
+		"DELETE WHERE s IN ($$a$$, $$b$$)":               false,
+		"DELETE WHERE s IN ($$a$$, 'b', 1)":              false,
+		"FREEZE WITH NAME $$x$$":                         false,
+		"MODIFY COMMENT $$with select from explain$$":    false,
+		"UPDATE s = $$a$$ WHERE 1 UNION ALL TABLE x":     true,
+		"UPDATE s = (SELECT $$a$$) WHERE 1":              true,
+		"DELETE WHERE s IN ($$a$$, b)":                   true,
+		"UPDATE s = ($$a$$ || (FROM x LIMIT 1)) WHERE 1": true,
+	} {
+		if got := OpaqueTextIsUngoverned(e, text); got != want {
+			t.Errorf("OpaqueTextIsUngoverned(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
