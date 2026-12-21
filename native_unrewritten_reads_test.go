@@ -1,6 +1,7 @@
 package rewriter
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/housegate/rewriter-go/internal/engine"
@@ -112,6 +113,13 @@ func TestTableRef_OpaqueTextQueriesWithoutASelectKeyword(t *testing.T) {
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o FREEZE PARTITION 1 WITH NAME 'x'", "")
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o DELETE WHERE a IS DISTINCT FROM 1", "")
 	}
+	// A heredoc is a string literal, whatever its text spells.
+	for sql, want := range map[string]string{
+		"ALTER TABLE db1.o UPDATE s = $$union$$ WHERE 1":  "ALTER TABLE phys.`db1.o` UPDATE s = $$union$$ WHERE 1",
+		"ALTER TABLE db1.o UPDATE s = ($$from$$) WHERE 1": "ALTER TABLE phys.`db1.o` UPDATE s = ($$from$$) WHERE 1",
+	} {
+		acceptedAs(t, e, "dynamic", tablerefOpts(false), sql, want)
+	}
 	// FROM inside a function's own syntax is not a subquery.
 	for _, sql := range []string{
 		"ALTER TABLE db1.o DELETE WHERE substring(s FROM 2) = 'x'",
@@ -191,7 +199,40 @@ func TestTableRef_RefusedTableSettingsInEveryAlterShape(t *testing.T) {
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1", "")
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o UPDATE setting = 1 WHERE reset = 2",
 			"ALTER TABLE phys.`db1.o` UPDATE setting = 1 WHERE reset = 2")
+		// An accepted setting ahead of other actions does not refuse them.
+		for _, sql := range []string{
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, DELETE WHERE x = 1",
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, ADD COLUMN y UInt32",
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, RESET SETTING merge_with_ttl_timeout",
+		} {
+			acceptedAs(t, e, mode, tablerefOpts(si), sql, "")
+		}
+		// What follows the list is still read: a refused setting, a
+		// subquery, a cross-table action and a lookup are refused there.
+		for _, sql := range []string{
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, MODIFY SETTING disk = 'd'",
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, drop = 2, storage_policy = 'p'",
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, ADD COLUMN y UInt32 DEFAULT (SELECT 1)",
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, ATTACH PARTITION 1 FROM db1.o2",
+			"ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, ADD COLUMN y UInt32 DEFAULT dictGet('db2.d', 'a', 1)",
+			"ALTER TABLE db1.t MODIFY SETTING ttl_only_drop_parts = 1, ADD COLUMN y UInt32",
+		} {
+			if si || !strings.Contains(sql, "db1.t ") {
+				refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+			}
+		}
 	}
+	for sql, msg := range map[string]string{
+		"ALTER TABLE db1.o MODIFY SETTING disk = 'd', UPDATE x = 1 WHERE 1":              "table setting disk is not accepted",
+		"ALTER TABLE db1.o MODIFY SETTING storage_policy = 'p', DELETE WHERE x = 1":      "table setting storage_policy is not accepted",
+		"ALTER TABLE db1.o MODIFY SETTING a = 1, ADD COLUMN y UInt8, RESET SETTING disk": "table setting disk is not accepted",
+	} {
+		if resp, err := doRewrite(e, sql, tablerefOpts(false)); err != nil || resp.GetMessage() != msg {
+			t.Errorf("%q: got %v %q, want %q", sql, err, resp.GetMessage(), msg)
+		}
+	}
+	acceptedAs(t, e, "dynamic", tablerefOpts(false), "ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1, UPDATE x = 1 WHERE 1",
+		"ALTER TABLE phys.`db1.o` MODIFY SETTING ttl_only_drop_parts = 1, UPDATE x = 1 WHERE 1")
 	const named = "table setting storage_policy is not accepted"
 	resp, err := doRewrite(e, "ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING storage_policy = 'p'", tablerefOpts(false))
 	if err != nil || resp.GetMessage() != named {
@@ -206,7 +247,7 @@ func TestTableRef_RefusedTableSettingsInEveryAlterShape(t *testing.T) {
 // the statements static mode refuses stay refused.
 func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T) {
 	e := newEngine(t)
-	opts := staticTableMapOpts(map[string]string{"db.x": "y", "db.z": "w", "x\\": "y2"})
+	opts := staticTableMapOpts(map[string]string{"db.x": "y", "db.z": "w", "x\\": "y2", "db.x$$": "y3"})
 	for sql, want := range map[string]string{
 		"RENAME TABLE db.x TO db.z":                         "RENAME TABLE db.y TO db.w",
 		"RENAME/*x*/TABLE db.x TO db.z":                     "RENAME/*x*/TABLE db.y TO db.w",
@@ -223,6 +264,18 @@ func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T)
 		"EXCHANGE//\nTABLES db.x AND db.z":            "EXCHANGE//\nTABLES db.y AND db.w",
 		"ALTER//\nTABLE db.x UPDATE a = 1 WHERE 1":    "ALTER//\nTABLE db.y UPDATE a = 1 WHERE 1",
 		"ALTER TABLE db.x // c\nUPDATE a = 1 WHERE 1": "ALTER TABLE db.y // c\nUPDATE a = 1 WHERE 1",
+		// A carriage return does not end a line comment.
+		"ALTER TABLE db.x --\r '\nUPDATE a = 1 WHERE 1": "ALTER TABLE db.y --\r '\nUPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x //\r '\nUPDATE a = 1 WHERE 1": "ALTER TABLE db.y //\r '\nUPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x #\r '\nUPDATE a = 1 WHERE 1":  "ALTER TABLE db.y #\r '\nUPDATE a = 1 WHERE 1",
+		"RENAME --\r '\nTABLE db.x TO db.z":             "RENAME --\r '\nTABLE db.y TO db.w",
+		// `$` is part of a word, and `$a$` without a closing tag is one.
+		"ALTER TABLE db.x CLEAR COLUMN IF EXISTS c$$, UPDATE a = 1 WHERE 1": "ALTER TABLE db.y CLEAR COLUMN IF EXISTS c$$, UPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x ON CLUSTER cl$$ UPDATE a = 1 WHERE 1":             "ALTER TABLE db.y ON CLUSTER cl$$ UPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x ON CLUSTER $a$ UPDATE a = 1 WHERE 1":              "ALTER TABLE db.y ON CLUSTER $a$ UPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x$$ UPDATE a = 1 WHERE 1":                           "ALTER TABLE db.y3 UPDATE a = 1 WHERE 1",
+		// ClickHouse skips the zero-width space as whitespace.
+		"ALTER\u200bTABLE db.x UPDATE a = 1 WHERE 1": "ALTER\u200bTABLE db.y UPDATE a = 1 WHERE 1",
 		// A “…” name is verbatim: its backslash does not hide what follows.
 		"ALTER TABLE “x\\” UPDATE/*c*/a = 1 WHERE 1": "ALTER TABLE y2 UPDATE/*c*/a = 1 WHERE 1",
 	} {
@@ -243,6 +296,15 @@ func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T)
 		"DETACH // it's\nTABLE db.x",
 		"ATTACH//\nTABLE db.x",
 		"DROP//\nDICTIONARY db.d",
+		"DETACH --\r USER\nTABLE db.x",
+		"ATTACH --\r '\nTABLE db.x",
+		"DROP --\r USER\nDICTIONARY db.d",
+		"DETACH\u2060TABLE db.x",
+		// A semicolon ahead of the statement.
+		"; RENAME TABLE db.x TO db.z",
+		"; ALTER TABLE db.x UPDATE a = 1 WHERE 1",
+		"; DETACH TABLE db.x",
+		";; SELECT 1",
 		"ALTER TABLE db.x ATTACH PARTITION 'p'\nFROM db.z",
 		"ALTER TABLE db.x ATTACH PARTITION 'p' /* c */ FROM db.z",
 		"ALTER TABLE db.x REPLACE PARTITION 'p'\tFROM db.z",

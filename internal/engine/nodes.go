@@ -496,11 +496,11 @@ func settingsPropertyKeys(property map[string]any) []string {
 // text, which the rewriter forwards verbatim. An action is the unquoted
 // keyword pair MODIFY | RESET then SETTING | SETTINGS, wherever it stands in
 // the token stream (after another action, with any whitespace or comment
-// between the two words). A MODIFY list runs to the end of the text, as
-// Polyglot keeps it (one Raw action up to the end of the statement); a RESET
-// list, which Polyglot splits at its commas, also ends at the keyword that
-// starts the next action (alterActionStart, when that word is not itself
-// spelled as a key of the list). It fails closed with an error
+// between the two words). A list runs to the end of the text or to the
+// keyword that starts the next action (alterActionStart): a key spelled like
+// an action verb is still a key, because a MODIFY key is followed by `=` and
+// a RESET key by `,` or the end, which no action keyword is. Whatever follows
+// the list stays in the text the opaque scans read. It fails closed with an error
 // (sealed as UnsupportedStatement) on anything it cannot vet (review round 9,
 // N17): ClickHouse decodes an escaped name (`\Nstorage_policy` applies
 // storage_policy), so every key must be verbatim-safe (settingNameVerbatim:
@@ -540,7 +540,7 @@ func modifySettingKeys(e Engine, sql string) ([]string, error) {
 					next = toks[i+1].TokenType
 				}
 				isKey := reset && (next == "" || next == "COMMA") || !reset && next == "EQ"
-				if reset && !isKey && i > at+2 && alterActionStart(tok) {
+				if !isKey && i > at+2 && alterActionStart(tok) {
 					expectKey = false
 					break list // the next action of the statement
 				}

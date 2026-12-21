@@ -235,10 +235,18 @@ func TestCreateTableStorage_alterSettingActionsInEveryShape(t *testing.T) {
 		{sql: "ALTER TABLE db1.t MODIFY  SETTING /* c */ disk = 'd'", want: []string{"disk"}},
 		{sql: "ALTER TABLE db1.t ADD COLUMN c UInt8, MODIFY SETTING disk = 'd'", want: []string{"disk"}},
 		{sql: "ALTER TABLE db1.t DELETE WHERE a = 1, MODIFY SETTING disk = 'd'", want: []string{"disk"}},
-		// A MODIFY list runs to the end of the text: anything after it that is
-		// not `key = value` cannot be vetted.
-		{sql: "ALTER TABLE db1.t MODIFY SETTING disk = 'd', UPDATE a = 1 WHERE 1", wantErr: true},
-		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, MODIFY COLUMN b UInt8", wantErr: true},
+		// A list ends at the keyword that starts the next action; a key
+		// spelled like an action verb is followed by `=` and stays a key.
+		{sql: "ALTER TABLE db1.t MODIFY SETTING disk = 'd', UPDATE a = 1 WHERE 1", want: []string{"disk"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, MODIFY COLUMN b UInt8", want: []string{"a"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, DELETE WHERE x = 1", want: []string{"a"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, ADD COLUMN y UInt32", want: []string{"a"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, RESET SETTING b", want: []string{"a", "b"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, MODIFY SETTING disk = 'd'", want: []string{"a", "disk"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, drop = 2, update = 3, storage_policy = 'p'", want: []string{"a", "drop", "update", "storage_policy"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, ADD COLUMN y UInt32, storage_policy = 'p'", want: []string{"a"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, b 2", wantErr: true},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1,", wantErr: true},
 		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTING `a.disk` = 1, b.c = 2", wantErr: true},
 		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTING", wantErr: true},
 		// No setting action: a column or a query-level clause that only
