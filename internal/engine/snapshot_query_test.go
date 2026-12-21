@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -335,5 +337,83 @@ func TestSnapshotSameStatementRefusesAnUnparsedTail(t *testing.T) {
 		if err := snapshotSameStatement(e, generated+tail, generated); err == nil {
 			t.Errorf("tail %q was accepted", tail)
 		}
+	}
+}
+
+// A CTE that reads the previous CTE twice shares that CTE's bound relations;
+// it does not own a second copy of them. A chain of such CTEs used to double
+// the analyzer's relation list at every link, so a statement of under 2 KiB
+// asked for gigabytes. The list must stay as long as the number of table
+// nodes in the statement, whatever the depth of the chain.
+func TestSnapshotChainedCTEsDoNotMultiplyBoundRelations(t *testing.T) {
+	lib := os.Getenv("POLYGLOT_SQL_FFI_PATH")
+	if lib == "" {
+		t.Skip("requires actual FFI")
+	}
+	e, err := NewPolyglot(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	catalog := []SnapshotTable{{Database: "t", Name: "dst", ID: "dst", Columns: []SnapshotColumn{{Name: "a", Type: "Int64", Ordinary: true}}}, {Database: "t", Name: "src", ID: "src", Columns: []SnapshotColumn{{Name: "a", Type: "Int64", Ordinary: true}}}}
+	links := map[string]string{
+		"union":        "SELECT a FROM c%d UNION ALL SELECT a FROM c%d",
+		"three unions": "SELECT a FROM c%[1]d UNION ALL SELECT a FROM c%[1]d UNION ALL SELECT a FROM c%[1]d",
+		"join":         "SELECT x.a FROM c%d AS x INNER ALL JOIN c%d AS y ON x.a = y.a",
+		"subquery":     "SELECT a FROM (SELECT a FROM c%d UNION ALL SELECT a FROM c%d)",
+	}
+	// The shallow chain fails fast when the list grows; the deep one is the
+	// shape that exhausted memory, so it runs only once the shallow one holds.
+	for _, depth := range []int{16, 30} {
+		if t.Failed() {
+			return
+		}
+		for name, link := range links {
+			t.Run(fmt.Sprintf("%s/%d", name, depth), func(t *testing.T) {
+				var sql strings.Builder
+				sql.WriteString("WITH c0 AS (SELECT a FROM t.src)")
+				for i := 1; i <= depth; i++ {
+					body := fmt.Sprintf(link, i-1, i-1)
+					if strings.Contains(link, "%[1]d") {
+						body = fmt.Sprintf(link, i-1)
+					}
+					fmt.Fprintf(&sql, ", c%d AS (%s)", i, body)
+				}
+				fmt.Fprintf(&sql, " INSERT INTO t.dst SELECT a FROM c%d", depth)
+				p, err := AnalyzeSnapshot(e, sql.String(), SnapshotOptions{Database: "t", Catalog: catalog})
+				if err != nil {
+					t.Fatalf("a chained-CTE snapshot was refused: %v", err)
+				}
+				if got := len(p.query.nodes); got != 1 {
+					t.Fatalf("the statement has one table node, the plan holds %d bound relations", got)
+				}
+				if len(p.ReadIDs) != 1 || p.ReadIDs[0] != "src" {
+					t.Fatalf("ReadIDs = %v, want [src]", p.ReadIDs)
+				}
+			})
+		}
+	}
+}
+
+// The analysis stops at the next query node once its context is done.
+func TestSnapshotAnalysisStopsWhenTheContextIsDone(t *testing.T) {
+	lib := os.Getenv("POLYGLOT_SQL_FFI_PATH")
+	if lib == "" {
+		t.Skip("requires actual FFI")
+	}
+	e, err := NewPolyglot(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	catalog := []SnapshotTable{{Database: "t", Name: "dst", ID: "dst", Columns: []SnapshotColumn{{Name: "a", Type: "Int64", Ordinary: true}}}, {Database: "t", Name: "src", ID: "src", Columns: []SnapshotColumn{{Name: "a", Type: "Int64", Ordinary: true}}}}
+	const sql = "INSERT INTO t.dst SELECT a FROM t.src"
+	if _, err := AnalyzeSnapshot(e, sql, SnapshotOptions{Database: "t", Catalog: catalog, Context: context.Background()}); err != nil {
+		t.Fatalf("a live context refused the snapshot: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := AnalyzeSnapshot(e, sql, SnapshotOptions{Database: "t", Catalog: catalog, Context: ctx}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled context returned %v, want context.Canceled", err)
 	}
 }
