@@ -1516,7 +1516,9 @@ func unquotedWord(tok rawToken, word string) bool {
 // alterActionStart reports a token that can follow an ALTER TABLE target: ON
 // (CLUSTER) or the keyword starting an action.
 func alterActionStart(tok rawToken) bool {
-	if tok.TokenType == "QUOTED_IDENTIFIER" {
+	// Only an unquoted word is a keyword: a string or a quoted name that
+	// spells one ('on', `update`) is data.
+	if !opaqueKeyword(tok) {
 		return false
 	}
 	switch strings.ToUpper(tok.Text) {

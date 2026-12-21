@@ -191,12 +191,18 @@ func TestTableRef_RefusedTableSettingsInEveryAlterShape(t *testing.T) {
 			"ALTER TABLE db1.o MODIFY SETTING index_granularity = 8192, storage_policy = 'p'",
 			"ALTER TABLE db1.o MODIFY  SETTING /* c */ disk = 'd'",
 			"ALTER TABLE db1.o DELETE WHERE a = 1, MODIFY SETTING disk = 'd'",
+			// An array value, and a string in it that spells an action keyword.
+			"ALTER TABLE db1.o MODIFY SETTING auto_statistics_types = ['uniq', 'on'], storage_policy = 'p', disk = 's3_disk'",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING auto_statistics_types = ['uniq', 'on'], storage_policy = 'p', disk = 's3_disk'",
+			"ALTER TABLE db1.o MODIFY SETTING a = {'update': 1, 'drop': 2}, storage_policy = 'p'",
+			"ALTER TABLE db1.o MODIFY SETTING a = ['x', 'update'",
 		} {
 			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
 		}
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o RESET SETTING ttl_only_drop_parts, merge_with_ttl_timeout",
 			"ALTER TABLE phys.\"db1.o\" RESET SETTING ttl_only_drop_parts, merge_with_ttl_timeout")
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1", "")
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o MODIFY SETTING auto_statistics_types = ['tdigest', 'uniq']", "")
 		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o UPDATE setting = 1 WHERE reset = 2",
 			"ALTER TABLE phys.`db1.o` UPDATE setting = 1 WHERE reset = 2")
 		// An accepted setting ahead of other actions does not refuse them.

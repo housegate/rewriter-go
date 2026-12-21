@@ -505,8 +505,7 @@ func settingsPropertyKeys(property map[string]any) []string {
 // N17): ClickHouse decodes an escaped name (`\Nstorage_policy` applies
 // storage_policy), so every key must be verbatim-safe (settingNameVerbatim:
 // no backslash, no doubled quote) and simple (no dotted compound name), and
-// the list must parse. A value's parenthesized argument list (`disk(…)`) is
-// skipped by depth so its commas never start a new key.
+// the list must parse, with every bracket of its values balanced.
 func modifySettingKeys(e Engine, sql string) ([]string, error) {
 	toks, err := tokenizeRaw(e, sql)
 	if err != nil {
@@ -557,20 +556,24 @@ func modifySettingKeys(e Engine, sql string) ([]string, error) {
 				expectKey = false
 				continue
 			}
+			// A value's bracket group of any kind — `disk(…)`, an array
+			// `['a', 'b']`, a map `{…}` — is skipped by depth, so a comma
+			// inside it never starts a key.
 			switch tok.TokenType {
-			case "L_PAREN":
+			case "L_PAREN", "L_BRACKET", "L_BRACE":
 				depth++
-			case "R_PAREN":
-				if depth > 0 {
-					depth--
-				}
+			case "R_PAREN", "R_BRACKET", "R_BRACE":
+				depth--
 			case "COMMA":
 				if depth == 0 {
 					expectKey = true
 				}
 			}
+			if depth < 0 {
+				return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
+			}
 		}
-		if expectKey {
+		if expectKey || depth != 0 {
 			return nil, fmt.Errorf("engine: unparseable table setting list %q", sql)
 		}
 	}
