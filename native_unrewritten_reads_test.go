@@ -237,3 +237,27 @@ func TestTableRef_ShowColumnsTargetThatIsNotANameIsRefused(t *testing.T) {
 		t.Errorf("got %v %q, want the protected-database refusal", err, resp.GetMessage())
 	}
 }
+
+// hasColumnInTable is accepted in its local (database, table, column) form
+// only. The longer forms name another server: rewriting them would send the
+// physical names there, and their database and table sit at other indexes.
+func TestTableRef_HasColumnInTableRemoteFormsAreRefused(t *testing.T) {
+	e := newEngine(t)
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"SELECT hasColumnInTable('attacker.example:9000', 'db1', 'o', 'a')",
+			"SELECT hasColumnInTable('localhost', 'db1', 'o', 'a')",
+			"SELECT hasColumnInTable('h', 'u', 'db1', 'o', 'a')",
+			"SELECT hasColumnInTable('h', 'u', 'p', 'db1', 'o', 'a')",
+			"SELECT hasColumnInTable('h', 'phys', 'db2.secret', 'c', 'db1', 'o')",
+			"SELECT hasColumnInTable('h', 'system', 'users', 'name', 'db1', 'o')",
+			"SELECT a FROM db1.o WHERE hasColumnInTable('h', 'db1', 'o', 'a')",
+			"INSERT INTO db1.o SELECT hasColumnInTable('h', 'db1', 'o', 'a')",
+			"SELECT hasColumnInTable('db1', 'o')",
+		} {
+			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+		}
+		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT hasColumnInTable('db1', 'o', 'a')", "SELECT hasColumnInTable('phys', 'db1.o', 'a')")
+	}
+}

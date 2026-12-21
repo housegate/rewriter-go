@@ -507,7 +507,11 @@ func sortedMapKeys(n map[string]any) []string {
 // asked to rewrite either family that measured out to always-refuse).
 func decodeStringLookupCall(name string, args []any) StringLookup {
 	if strings.HasPrefix(strings.ToLower(name), "hascolumnintable") {
-		if len(args) < 3 {
+		// Only the local (database, table, column) form is decoded. The
+		// 4-, 5- and 6-argument forms name another server ClickHouse would
+		// connect to, and place the database and table at other indexes;
+		// an undecoded call is refused by every caller.
+		if len(args) != 3 {
 			return StringLookup{Function: name}
 		}
 		dbLit, dbOK := literalStringArg(args[len(args)-3])
