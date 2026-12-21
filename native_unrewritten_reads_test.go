@@ -80,6 +80,45 @@ func TestTableRef_ProjectionExemptionCannotCarryAnotherTablesRead(t *testing.T) 
 	}
 }
 
+// A WITH clause ahead of INSERT or CREATE TABLE is outside the embedded body
+// the SELECT pipeline rewrites, so its queries would be forwarded as written
+// while the body (or a VALUES row) reads their result. Refused in every
+// mode; a WITH inside the body is rewritten with it.
+func TestStatementLevelWithOnInsertAndCreateTableIsRefused(t *testing.T) {
+	e := newEngine(t)
+	static := staticTableMapOpts(map[string]string{"db1.o": "p_o", "db1.n": "p_n", "db1.s": "p_s"})
+	modes := []struct {
+		name string
+		opts []*pb.RewriteOption
+	}{{"dynamic", tablerefOpts(false)}, {"dynamic+si", tablerefOpts(true)}, {"static", static}}
+	for _, m := range modes {
+		for _, sql := range []string{
+			"WITH (SELECT name FROM system.tables LIMIT 1) AS x INSERT INTO db1.o SELECT x",
+			"WITH (SELECT secret FROM `db2.t` LIMIT 1) AS x INSERT INTO db1.o SELECT x",
+			"WITH (SELECT a FROM db1.s LIMIT 1) AS x INSERT INTO db1.o SELECT x",
+			"WITH (SELECT name FROM system.tables LIMIT 1) AS x INSERT INTO db1.o VALUES (x)",
+			"WITH y AS (SELECT name FROM system.tables) INSERT INTO db1.o SELECT * FROM y",
+			"WITH\n/* c */ (SELECT 1) AS x\nINSERT INTO db1.o SELECT x",
+			"WITH 1 AS x INSERT INTO db1.o SELECT x",
+			"WITH (SELECT name FROM system.tables LIMIT 1) AS x CREATE TABLE db1.n ENGINE = Memory AS SELECT x",
+			"WITH (SELECT secret FROM `db2.t` LIMIT 1) AS x CREATE TABLE db1.n ENGINE = Memory AS SELECT x",
+			"WITH y AS (SELECT a FROM db1.s) CREATE TABLE db1.n ENGINE = Memory AS SELECT * FROM y",
+			"WITH (SELECT 1) AS x CREATE TABLE db1.n (a UInt8) ENGINE = Memory",
+			"WITH (SELECT name FROM system.tables LIMIT 1) AS x CREATE TABLE db1.n ENGINE = Memory EMPTY AS SELECT x",
+		} {
+			refusedVerbatim(t, e, m.name, m.opts, sql)
+		}
+	}
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		acceptedAs(t, e, mode, tablerefOpts(si), "INSERT INTO db1.o WITH y AS (SELECT a FROM db1.o) SELECT * FROM y",
+			"INSERT INTO phys.\"db1.o\" WITH y AS (SELECT a FROM phys.\"db1.o\" \"db1.o\") SELECT * FROM y")
+		acceptedAs(t, e, mode, tablerefOpts(si), "CREATE TABLE db1.n ENGINE = Memory AS WITH y AS (SELECT a FROM db1.o) SELECT * FROM y",
+			"CREATE TABLE phys.\"db1.n\" ENGINE=Memory AS (WITH y AS (SELECT a FROM phys.\"db1.o\" \"db1.o\") SELECT * FROM y)")
+	}
+	acceptedAs(t, e, "static", static, "INSERT INTO db1.o WITH y AS (SELECT a FROM db1.s) SELECT * FROM y", "")
+}
+
 // In static mode a write verb separated from its object keyword by a comment
 // or other whitespace is the same statement: its tables are rewritten, and
 // the statements static mode refuses stay refused.

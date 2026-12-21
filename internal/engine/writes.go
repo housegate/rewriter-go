@@ -816,6 +816,29 @@ func SetCreateSelectBody(ast AST, body AST) (AST, error) {
 	return AST(out), nil
 }
 
+// StatementLevelWith reports an INSERT or CREATE TABLE that carries a WITH
+// clause of its own, ahead of the statement keyword: `WITH … INSERT INTO t
+// SELECT …` (insert.with) or `WITH … CREATE TABLE t … AS SELECT …`
+// (create_table.with_cte). The clause is not part of the embedded body
+// ExtractInsertBody / ExtractCreateSelectBody hand to the SELECT pipeline, so
+// its queries would be forwarded unrewritten and unreported while the body
+// (and an INSERT's VALUES rows) can read their results; the caller refuses
+// the statement. A WITH inside the body (`INSERT INTO t WITH … SELECT …`) is
+// part of the body and is rewritten with it.
+func StatementLevelWith(ast AST) (bool, error) {
+	kind, body, _, err := bodyOf(ast)
+	if err != nil || body == nil {
+		return false, err
+	}
+	switch kind {
+	case NodeInsert:
+		return body["with"] != nil, nil
+	case NodeCreateTable:
+		return body["with_cte"] != nil, nil
+	}
+	return false, nil
+}
+
 // isReadBody reports whether a node is a {"select"|"union"|"intersect"|"except": …} statement.
 func isReadBody(n map[string]any) bool {
 	for _, k := range []string{NodeSelect, NodeUnion, NodeIntersect, NodeExcept} {
