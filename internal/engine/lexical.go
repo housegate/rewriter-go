@@ -1518,7 +1518,8 @@ func opaqueSQLTokens(sql string, maxTokens int) []string {
 			}
 			toks = append(toks, "<NONASCII>")
 			i += size
-		case i+1 < len(sql) && sql[i] == '-' && sql[i+1] == '-':
+		case i+1 < len(sql) && (sql[i] == '-' && sql[i+1] == '-' || sql[i] == '/' && sql[i+1] == '/'):
+			// `--` and `//` both start a comment that runs to the end of the line.
 			i += 2
 			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
 				i++
@@ -1588,39 +1589,24 @@ func opaqueSQLTokens(sql string, maxTokens int) []string {
 
 // opaqueUnicodeQuoteEnd consumes ClickHouse's paired Unicode quote forms:
 // curly single quotes for strings and curly double quotes for identifiers.
-// As with the ASCII scanner above, backslash escapes and doubled closing
-// delimiters remain inside the one opaque token; an unterminated quote consumes
-// the rest of the prefix conservatively.
+// ClickHouse takes their body verbatim up to the first closing quote: a
+// backslash is an ordinary character there and a closing quote cannot be
+// doubled (decodeQuotedIdentifier), so `“x\”` ends at its closing quote. An
+// unterminated quote consumes the rest of the prefix conservatively.
 func opaqueUnicodeQuoteEnd(sql string, start int) (int, bool) {
 	opener, openerSize := utf8.DecodeRuneInString(sql[start:])
-	var closer rune
+	var closer string
 	switch opener {
 	case '\u2018':
-		closer = '\u2019'
+		closer = "\u2019"
 	case '\u201c':
-		closer = '\u201d'
+		closer = "\u201d"
 	default:
 		return start, false
 	}
-	for i := start + openerSize; i < len(sql); {
-		if sql[i] == '\\' && i+1 < len(sql) {
-			_, escapedSize := utf8.DecodeRuneInString(sql[i+1:])
-			i += 1 + escapedSize
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(sql[i:])
-		if r != closer {
-			i += size
-			continue
-		}
-		if next := i + size; next < len(sql) {
-			nextRune, nextSize := utf8.DecodeRuneInString(sql[next:])
-			if nextRune == closer {
-				i = next + nextSize
-				continue
-			}
-		}
-		return i + size, true
+	body := start + openerSize
+	if end := strings.Index(sql[body:], closer); end >= 0 {
+		return body + end + len(closer), true
 	}
 	return len(sql), true
 }

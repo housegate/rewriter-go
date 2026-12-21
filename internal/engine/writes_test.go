@@ -1688,3 +1688,43 @@ func TestRawActionIsCrossTable_wordSeparators(t *testing.T) {
 		}
 	}
 }
+
+// `//` starts a line comment like `--`, and a “…” or ‘…’ Unicode-quoted body
+// is verbatim (a backslash does not escape its closing quote): neither may
+// hide the keyword that follows. A word that only appears inside a comment or
+// a string does not classify the statement.
+func TestClassifyWriteCommand_slashCommentsAndUnicodeQuotes(t *testing.T) {
+	cases := []struct {
+		sql string
+		sub CommandSub
+	}{
+		{"DETACH//\nTABLE db.x", CmdBareReject},
+		{"DETACH // it's\nTABLE db.x", CmdBareReject},
+		{"DETACH // \"\nVIEW db.x", CmdBareReject},
+		{"ATTACH//\nTABLE db.x", CmdBareReject},
+		{"DROP//\nDICTIONARY db.d", CmdBareReject},
+		{"DROP // USER\r\nDICTIONARY db.d", CmdBareReject},
+		{"ALTER//\nTABLE db.x UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db.x // c\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"RENAME//\nTABLE db.x TO db.z", CmdRename},
+		{"RENAME // DATABASE\nTABLE db.x TO db.z", CmdRename},
+		{"EXCHANGE//\nTABLES db.x AND db.z", CmdExchange},
+		{"OPTIMIZE//\nTABLE db.x", CmdBareReject},
+		{"ALTER TABLE “x\\” UPDATE/*c*/a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE “x\\”\nUPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE “a””b” UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE t COMMENT COLUMN c ‘a\\’, UPDATE/**/a = 1 WHERE 1", CmdAlterUpdate},
+		// UPDATE only inside a comment, a string or a quoted name.
+		{"ALTER TABLE db.x /* UPDATE */ DELETE WHERE 1", CmdNone},
+		{"ALTER TABLE db.x // UPDATE\nDELETE WHERE 1", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT 'please UPDATE me'", CmdNone},
+		{"ALTER TABLE db.x MODIFY COMMENT ‘please UPDATE me’", CmdNone},
+		{"ALTER TABLE “ UPDATE ” DELETE WHERE 1", CmdNone},
+		{"ALTER TABLE ` UPDATE ` DELETE WHERE 1", CmdNone},
+	}
+	for _, c := range cases {
+		if got := classifyWriteCommand(c.sql); got != c.sub {
+			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
+		}
+	}
+}

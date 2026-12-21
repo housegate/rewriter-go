@@ -1097,9 +1097,7 @@ func classifyWriteCommand(sql string) CommandSub {
 		return CmdExchange
 	case first == "EXCHANGE" && len(toks) > 1: // EXCHANGE DICTIONARIES → reject
 		return CmdBareReject
-	case first == "ALTER" && word(1, "TABLE") && (hasWord(toks, "UPDATE") || containsWord(strings.ToUpper(sql), "UPDATE")):
-		// The whitespace-delimited match is kept beside the lexical one so
-		// that no text classified as an UPDATE before stops being one.
+	case first == "ALTER" && word(1, "TABLE") && hasWord(toks, "UPDATE"):
 		return CmdAlterUpdate
 	case attachDetachDDL(toks, "DETACH"): // DETACH TABLE/VIEW/DB/DICTIONARY
 		return CmdBareReject
@@ -1135,17 +1133,6 @@ func attachDetachDDL(toks []string, verb string) bool {
 		return len(toks) > 2 && toks[2] == "TABLE"
 	case "MATERIALIZED":
 		return len(toks) > 2 && toks[2] == "VIEW"
-	}
-	return false
-}
-
-// containsWord reports whether upper-cased haystack contains word as a
-// whitespace-delimited token (avoids matching UPDATE inside an identifier).
-func containsWord(haystack, word string) bool {
-	for _, f := range strings.Fields(haystack) {
-		if f == word {
-			return true
-		}
 	}
 	return false
 }

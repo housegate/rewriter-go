@@ -164,7 +164,7 @@ func TestTableRef_RefusedTableSettingsInEveryAlterShape(t *testing.T) {
 // the statements static mode refuses stay refused.
 func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T) {
 	e := newEngine(t)
-	opts := staticTableMapOpts(map[string]string{"db.x": "y", "db.z": "w"})
+	opts := staticTableMapOpts(map[string]string{"db.x": "y", "db.z": "w", "x\\": "y2"})
 	for sql, want := range map[string]string{
 		"RENAME TABLE db.x TO db.z":                         "RENAME TABLE db.y TO db.w",
 		"RENAME/*x*/TABLE db.x TO db.z":                     "RENAME/*x*/TABLE db.y TO db.w",
@@ -176,6 +176,13 @@ func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T)
 		"ALTER\tTABLE\ndb.x\nUPDATE a = 1 WHERE 1":          "ALTER\tTABLE\ndb.y\nUPDATE a = 1 WHERE 1",
 		"ALTER TABLE db.x MOVE PARTITION 'p' TO DISK 'd'":   "ALTER TABLE db.y MOVE PARTITION 'p' TO DISK 'd'",
 		"ALTER TABLE db.x FETCH PARTITION 'p' FROM '/zk/p'": "ALTER TABLE db.y FETCH PARTITION 'p' FROM '/zk/p'",
+		// `//` is a line comment too.
+		"RENAME//\nTABLE db.x TO db.z":                "RENAME//\nTABLE db.y TO db.w",
+		"EXCHANGE//\nTABLES db.x AND db.z":            "EXCHANGE//\nTABLES db.y AND db.w",
+		"ALTER//\nTABLE db.x UPDATE a = 1 WHERE 1":    "ALTER//\nTABLE db.y UPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x // c\nUPDATE a = 1 WHERE 1": "ALTER TABLE db.y // c\nUPDATE a = 1 WHERE 1",
+		// A “…” name is verbatim: its backslash does not hide what follows.
+		"ALTER TABLE “x\\” UPDATE/*c*/a = 1 WHERE 1": "ALTER TABLE y2 UPDATE/*c*/a = 1 WHERE 1",
 	} {
 		acceptedAs(t, e, "static", opts, sql, want)
 	}
@@ -190,6 +197,10 @@ func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T)
 		"RENAME/**/DICTIONARY db.x TO db.z",
 		"EXCHANGE -- c\nDICTIONARIES db.x AND db.z",
 		"OPTIMIZE/**/TABLE db.x",
+		"DETACH//\nTABLE db.x",
+		"DETACH // it's\nTABLE db.x",
+		"ATTACH//\nTABLE db.x",
+		"DROP//\nDICTIONARY db.d",
 		"ALTER TABLE db.x ATTACH PARTITION 'p'\nFROM db.z",
 		"ALTER TABLE db.x ATTACH PARTITION 'p' /* c */ FROM db.z",
 		"ALTER TABLE db.x REPLACE PARTITION 'p'\tFROM db.z",
