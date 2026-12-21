@@ -345,6 +345,166 @@ func ValuelessRefusedSetting(ast AST) (name string, hit bool, err error) {
 	return name, hit, nil
 }
 
+// ValuelessRefusedSettingInText is the value-less rule for text the parser
+// keeps as text — a command node (EXPLAIN, DESCRIBE, RENAME, …), a raw
+// statement, the raw actions of an ALTER, the query text after an INSERT
+// column list — where there is no parse to ask (ValuelessRefusedSetting). It
+// reads every settings list of the text on its own
+// (settingsKeywordOpensAList, valuelessRefusedSetting). In such text a
+// column, alias or table named settings cannot be told from the clause
+// keyword, so a run of names after one that reads exactly like a settings
+// list and ends in a refused name is refused too. A tokenizer failure is an
+// error the caller refuses.
+func ValuelessRefusedSettingInText(e Engine, text string) (name string, hit bool, err error) {
+	if !strings.Contains(strings.ToUpper(text), "SETTINGS") {
+		return "", false, nil
+	}
+	toks, err := tokenizeRaw(e, text)
+	if err != nil {
+		return "", false, err
+	}
+	for i, tok := range toks {
+		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") && settingsKeywordOpensAList(toks, i) {
+			if name, hit := valuelessRefusedSetting(toks[i+1:]); hit {
+				return name, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+// settingsKeywordOpensAList reports whether the SETTINGS keyword toks[i]
+// opens a settings list. It does not in `SHOW [CHANGED] SETTINGS …`, anchored
+// at the statement's head (showSettingsKeyword), and where it is directly
+// followed by PROFILE | PROFILES in a statement that starts with CREATE /
+// ALTER / DROP / SHOW / MOVE: there the keyword names an object kind. The
+// second test is not anchored to the statement's header; a `SETTINGS PROFILE`
+// further on in such a statement is exempt too, which the server's profile
+// grammar makes harmless today (measured: a bare name after `SETTINGS PROFILE
+// 'p',` is read as another profile's name, which does not exist, and after
+// an assignment it is a syntax error; no setting is applied either way). A
+// column or alias spelled like one of those verbs in front of a real
+// SETTINGS clause exempts nothing.
+func settingsKeywordOpensAList(toks []rawToken, i int) bool {
+	if showSettingsKeyword(toks, i) {
+		return false
+	}
+	word := func(j int, words ...string) bool {
+		if j >= len(toks) || !opaqueKeyword(toks[j]) {
+			return false
+		}
+		for _, w := range words {
+			if strings.EqualFold(toks[j].Text, w) {
+				return true
+			}
+		}
+		return false
+	}
+	return !(word(0, "CREATE", "ALTER", "DROP", "SHOW", "MOVE") && word(i+1, "PROFILE", "PROFILES"))
+}
+
+// valuelessRefusedSetting reports a refused setting written without a value
+// in the settings list that toks start: ClickHouse 26.8 reads a bare Bool
+// setting name in SET / SETTINGS as `= true`, in every position that takes a
+// list (measured: a query, a subquery, each arm of a set operation, an INSERT
+// header, a CREATE TABLE, SET; 25.8 accepts it nowhere).
+//
+// The walk reads the list item by item, with an item grammar that is a
+// superset of what the server was measured to accept, and stops at the first
+// thing that is not such an item. Stopping is safe in both directions: the
+// server answers a syntax error there, so nothing behind it is applied, and
+// text that is no list at all — what follows a column, alias or table named
+// settings — ends the walk at once. An item is
+//
+//   - a name: a bare word or a quoted identifier, with any `.name` parts;
+//   - then nothing (a value-less item), or `=` / `==` and one value: an
+//     optional sign and one literal or word (a number in any spelling, a
+//     string, a heredoc, DEFAULT, true, …), or one balanced `{…}` group (a
+//     map, a typed parameter);
+//   - followed by a comma, after which the next item is read, or by the end
+//     of the list (settingsItemEnds).
+//
+// A refused name the server accepts bare (valuelessSettingRejected excludes
+// the others) is reported when it is itself a complete value-less item.
+// ASC and DESC, which follow a column named settings in an ORDER BY and are
+// no settings (measured), start no list.
+func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
+	for i := 0; i < len(toks) && rawTableNameTok(toks[i]); {
+		first := i
+		for i++; i+1 < len(toks) && toks[i].TokenType == "DOT" && rawTableNameTok(toks[i+1]); {
+			i += 2
+		}
+		if i < len(toks) && toks[i].TokenType == "EQ" {
+			i++
+			if i < len(toks) && (toks[i].TokenType == "DASH" || toks[i].TokenType == "PLUS") {
+				i++
+			}
+			switch {
+			case i >= len(toks):
+				return "", false
+			case toks[i].TokenType == "L_BRACE":
+				end, ok := balancedTokenGroupEnd(toks, i, "L_BRACE", "R_BRACE")
+				if !ok {
+					return "", false
+				}
+				i = end
+			case strings.HasSuffix(toks[i].TokenType, "NUMBER"), strings.HasSuffix(toks[i].TokenType, "STRING"), rawTableNameTok(toks[i]):
+				i++
+			default:
+				return "", false
+			}
+			if !settingsItemEnds(toks, i) {
+				return "", false
+			}
+		} else {
+			tok := toks[first]
+			word := strings.ToUpper(tok.Text)
+			if !settingsItemEnds(toks, i) || first == 0 && (word == "ASC" || word == "DESC") {
+				return "", false
+			}
+			if i == first+1 && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
+				return tok.Text, true
+			}
+		}
+		if i >= len(toks) || toks[i].TokenType != "COMMA" {
+			return "", false
+		}
+		i++
+	}
+	return "", false
+}
+
+// settingsItemEnds reports whether toks[i] can directly follow an item of a
+// settings list: a comma, or the end of the list. Measured on ClickHouse
+// 26.8.37.168 after a bare last item: the end of the text, `;`, a closing
+// bracket (a subquery's clause), FORMAT, UNION / INTERSECT / EXCEPT, INTO
+// OUTFILE, PARALLEL WITH, another SETTINGS clause, the SELECT / WITH / VALUES
+// or parenthesised query of an INSERT, and the COMMENT / AS / EMPTY AS of a
+// CREATE TABLE. LIMIT, ORDER BY, WINDOW and a storage clause are syntax
+// errors there.
+func settingsItemEnds(toks []rawToken, i int) bool {
+	if i >= len(toks) {
+		return true
+	}
+	tok := toks[i]
+	switch tok.TokenType {
+	case "COMMA", "SEMICOLON", "L_PAREN":
+		return true
+	}
+	if isClosingBracket(tok.TokenType) {
+		return true
+	}
+	if !opaqueKeyword(tok) {
+		return false
+	}
+	switch strings.ToUpper(tok.Text) {
+	case "FORMAT", "UNION", "INTERSECT", "EXCEPT", "INTO", "PARALLEL", "SETTINGS",
+		"SELECT", "WITH", "VALUES", "COMMENT", "AS", "EMPTY":
+		return true
+	}
+	return false
+}
+
 // valuelessRefusedInSet is the same rule for a session SET statement, which
 // Polyglot keeps as text. toks start at the SET keyword, so the whole
 // statement is the list: a bare refused name standing alone between the

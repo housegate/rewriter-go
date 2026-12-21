@@ -161,6 +161,127 @@ func TestValuelessRefusedSettingFromTheParse(t *testing.T) {
 	}
 }
 
+// The guard against a walk that reads less than the server does, for text the
+// parser keeps as text: every item shape measured as accepted by ClickHouse
+// 26.8.37.168 in a settings list must be an item to the walk, in first
+// position and after another item, so that a bare refused name behind it is
+// found. TestValuelessRefusedSettingFromTheParse holds the same shapes for
+// the statements the parser models.
+func TestValuelessWalkReadsEveryItemTheServerAccepts(t *testing.T) {
+	e := newTestEngine(t)
+	const b = "enable_streaming_queries"
+	items := []string{
+		"max_threads = 1",
+		"max_threads=1",
+		"max_threads == 1",
+		"max_threads = -1",
+		"max_threads = 0x2",
+		"max_threads = DEFAULT",
+		"max_threads = 1.5e3",
+		"log_comment = 'a'",
+		"log_comment = $$hi$$",
+		"final",
+		"`max_threads` = 1",
+		"\"max_threads\" = 1",
+		"SQL_x = 1",
+		"SQL_a.b = 1",
+		"SQL_a.b.c = 1",
+		"SQL_a.`b` = 1",
+		"`SQL_a`.b = 1",
+		"`SQL_a`.`b` = 1",
+		"SQL_a . b = 1",
+		"/* c */ max_threads = 1 /* c */",
+		"\n-- c\nmax_threads = 1",
+		"http_response_headers = {'a': 'b'}",
+		"http_response_headers = {'a': 'b', 'c': 'd'}",
+		"max_threads = {n:UInt64}",
+		"use_query_cache = true",
+		"log_comment = default",
+		// A clause keyword as a part of a dotted name is a name part.
+		"SQL_a.values = 1",
+		"SQL_a.with = 1",
+		"SQL_a.select.b = 1",
+		"SQL_a.format.b = 1",
+		"SQL_a.from = 1",
+		"SQL_a.where = 1",
+		"SQL_a.settings = 1",
+		"SQL_a.union = 1",
+		"SQL_a.as = 1",
+		"SQL_a.`x y` = 1",
+		"SQL_a.1b = 1",
+		"SQL_format = 1",
+		// Values.
+		"SQL_x = DEFAULT",
+		"SQL_x = NULL",
+		"SQL_x = +1",
+		"SQL_x = 1.5",
+		"SQL_x = inf",
+		"SQL_x = -inf",
+		"SQL_x = x'41'",
+		"SQL_x = true",
+	}
+	for _, item := range items {
+		for _, sql := range []string{
+			"SELECT a FROM t SETTINGS " + item + ", " + b,
+			"SELECT a FROM t SETTINGS max_block_size = 1, " + item + ", " + b,
+			"SELECT a FROM t SETTINGS " + item + ", " + b + " FORMAT TSV",
+			"INSERT INTO t (a) SETTINGS " + item + ", " + b + " VALUES (1)",
+			"EXPLAIN SELECT a FROM t SETTINGS " + item + ", " + b,
+			"DESCRIBE TABLE t SETTINGS " + item + ", " + b + " FORMAT TSV",
+			"DELETE WHERE a = 1 SETTINGS " + item + ", " + b,
+		} {
+			if name, hit, err := ValuelessRefusedSettingInText(e, sql); err != nil || !hit || name != b {
+				t.Errorf("ValuelessRefusedSettingInText(%q) = %q, %v, %v; want %q", sql, name, hit, err, b)
+			}
+		}
+	}
+	// What may follow a bare last item, as measured.
+	for _, tail := range []string{"", ";", " FORMAT TSV", " UNION ALL SELECT 1", " INTERSECT SELECT 1", " EXCEPT SELECT 1",
+		" INTO OUTFILE 'x'", " PARALLEL WITH SELECT 1", " SETTINGS max_threads = 1", ") AS s", " SELECT 1", " WITH 1 AS x SELECT x",
+		" VALUES (1)", " (SELECT 1)", " COMMENT 'x'", " AS SELECT 1", " AS (SELECT 1)", " EMPTY AS SELECT 1"} {
+		sql := "X SETTINGS max_threads = 1, " + b + tail
+		if strings.HasPrefix(tail, ")") {
+			sql = "SELECT * FROM (SELECT 1 SETTINGS max_threads = 1, " + b + tail
+		}
+		if name, hit, err := ValuelessRefusedSettingInText(e, sql); err != nil || !hit || name != b {
+			t.Errorf("ValuelessRefusedSettingInText(%q) = %q, %v, %v; want %q", sql, name, hit, err, b)
+		}
+	}
+}
+
+// In kept text the walk reads each settings list on its own; the SHOW
+// SETTINGS forms and the SETTINGS PROFILE of a profile statement open none;
+// and a table named settings followed by names that read like a list is
+// taken for one.
+func TestValuelessRefusedSettingInText(t *testing.T) {
+	e := newTestEngine(t)
+	const b = "enable_streaming_queries"
+	for sql, want := range map[string]string{
+		"EXPLAIN SELECT a FROM t SETTINGS " + b:                                               b,
+		"EXPLAIN SELECT a FROM (SELECT a FROM t SETTINGS " + b + ") SETTINGS max_threads = 1": b,
+		"SETTINGS max_threads = 1 SELECT a FROM t SETTINGS " + b:                              b,
+		"SETTINGS " + b + " (SELECT 1)":                                                       b,
+		"RENAME TABLE a TO b SETTINGS " + b:                                                   b,
+		"DELETE WHERE a = 1 SETTINGS max_threads = 1, " + b:                                   b,
+		"EXPLAIN SELECT a FROM t AS show SETTINGS " + b:                                       b,
+		"EXPLAIN SELECT a FROM t SETTINGS max_threads = 1, final":                             "",
+		"EXPLAIN SELECT a FROM t SETTINGS log_comment = '" + b + "'":                          "",
+		"EXPLAIN SELECT settings cfg, a + 1, user_dialect FROM t":                             "",
+		"EXPLAIN SELECT settings AS cfg, user_dialect FROM t":                                 "",
+		"DESCRIBE (SELECT settings, count() FROM t GROUP BY settings ORDER BY settings)":      "",
+		"SHOW SETTINGS LIKE 'allow%'":                                                         "",
+		"SHOW CHANGED SETTINGS":                                                               "",
+		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1":                                  "",
+		"DROP SETTINGS PROFILE IF EXISTS p":                                                   "",
+		// Over-refused: no parse tells this table from the clause keyword.
+		"EXPLAIN SELECT a FROM settings s, user_dialect": "user_dialect",
+	} {
+		if name, hit, err := ValuelessRefusedSettingInText(e, sql); err != nil || hit != (want != "") || name != want {
+			t.Errorf("ValuelessRefusedSettingInText(%q) = %q, %v, %v; want %q", sql, name, hit, err, want)
+		}
+	}
+}
+
 // The assignment rule is unchanged by a value-less item: a refused name is
 // reported by SettingsBackstop only where `=` follows it.
 func TestSettingsBackstopNeedsAnAssignment(t *testing.T) {

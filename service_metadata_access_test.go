@@ -871,7 +871,10 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 // list the parser reads — a query's, a subquery's, each arm's of a set
 // operation, an INSERT's, a CREATE TABLE's storage clause — in any position
 // of the list and whatever stands in front of the SETTINGS keyword, and in a
-// session SET. A column, alias or table named settings starts no list.
+// session SET. A column, alias or table named settings starts no list. In a
+// statement the parser keeps as text (EXPLAIN, DESCRIBE, RENAME, the actions
+// of an ALTER, the query after an INSERT column list, …) the name is found by
+// reading the text.
 // Checked on the request alone and with the caller's own rewrite options.
 func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 	svc := metadataService(t)
@@ -931,6 +934,28 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192, " + name,
 			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS " + name + ", index_granularity = 8192",
 			"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + name + " AS (SELECT a FROM Transfer)",
+			// Kept as text by the parser.
+			"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM Transfer SETTINGS " + name,
+			"INSERT INTO Transfer SETTINGS " + name + " (SELECT 1)",
+			"EXPLAIN SELECT a FROM Transfer SETTINGS " + name,
+			"EXPLAIN SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
+			"DESCRIBE TABLE Transfer SETTINGS " + name,
+			"DESCRIBE TABLE Transfer SETTINGS SQL_a.b = 1, " + name + " FORMAT TSV",
+			"RENAME TABLE Transfer TO Transfer2 SETTINGS " + name,
+			"RENAME TABLE Transfer TO Transfer2 SETTINGS SQL_a.b = 1, " + name,
+			"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS " + name,
+			"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS SQL_a.b = 1, " + name,
+			"ALTER TABLE Transfer UPDATE a = 1 WHERE 1 SETTINGS " + name,
+			"ALTER TABLE Transfer UPDATE a = 1 WHERE 1 SETTINGS max_threads = 1, " + name,
+			"OPTIMIZE TABLE Transfer SETTINGS " + name,
+			"CHECK TABLE Transfer SETTINGS " + name,
+			"EXISTS TABLE Transfer SETTINGS " + name,
+			"SHOW TABLES SETTINGS " + name,
+			"SHOW CREATE TABLE Transfer SETTINGS " + name,
+			"KILL QUERY WHERE query_id = 'x' SETTINGS " + name,
+			"TRUNCATE TABLE Transfer SETTINGS " + name,
+			"DROP TABLE Transfer SETTINGS " + name,
+			"BACKUP TABLE Transfer TO Null SETTINGS " + name,
 			"INSERT INTO Transfer SETTINGS SQL_a.b = 1, " + name + " FORMAT CSV\n1",
 			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
 			"SELECT a FROM Transfer SETTINGS http_response_headers = {'a': 'b'}, " + name,
@@ -956,6 +981,8 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"INSERT INTO Transfer (a) SETTINGS SQL_a.values = 1, " + b + " VALUES (1)",
 		"CREATE TABLE n (a UInt8) ENGINE = TinyLog SETTINGS SQL_a.values = 1, " + b,
 		"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS SQL_a.format.b = 1, " + b,
+		"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS SQL_a.values = 1, " + b,
+		"EXPLAIN SELECT a FROM Transfer SETTINGS SQL_a.format.b = 1, " + b,
 		"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT a FROM Transfer SETTINGS SQL_a.values = 1, " + b,
 	} {
 		for _, req := range []*pb.RewriteSQLRequest{bare(sql), sentioRequest(sql, true)} {
@@ -1024,9 +1051,28 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 VALUES (1)",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, max_block_size = 2 SELECT settings cfg, a, user_dialect FROM Transfer",
 		"INSERT INTO Transfer (a) SETTINGS log_comment = 'x', max_threads = 0x2 SELECT a FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS async_insert VALUES (1)",
+		"INSERT INTO Transfer (a) SETTINGS SQL_a.b = 1 VALUES (1)",
+		// Kept as text, with a column named settings that no list follows.
+		"EXPLAIN SELECT settings cfg, a + 1, user_dialect FROM Transfer",
+		"EXPLAIN SELECT settings AS cfg, user_dialect FROM Transfer",
+		"DESCRIBE (SELECT settings, count() FROM Transfer GROUP BY settings ORDER BY settings)",
+		"ALTER TABLE Transfer DELETE WHERE settings = 1",
 	} {
 		if resp := rewriteReq(t, svc, bare(sql)); resp.GetCode() != pb.RewriteCode_Success {
 			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+	// Still refused, in a statement the parser keeps as text only: a column
+	// or table named settings followed by names that read exactly like a
+	// settings list and end in a name spelled like a refused setting. The
+	// same queries outside EXPLAIN are accepted above.
+	for _, sql := range []string{
+		"EXPLAIN SELECT a FROM settings s, user_dialect",
+		"EXPLAIN SELECT settings cfg, t.a, user_dialect AS lang FROM Transfer AS t",
+	} {
+		if resp := rewriteReq(t, svc, bare(sql)); resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success; the pinned refusal is gone, update this test", sql)
 		}
 	}
 	// The same with the caller's own rewrite options.

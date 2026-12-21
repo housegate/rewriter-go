@@ -111,22 +111,6 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if _, hit, err := ValuelessRefusedSetting(ast); err != nil || hit {
 		return hit, err
 	}
-	// `INSERT INTO t (cols) SETTINGS …` is text to the parser from the
-	// SETTINGS keyword on, which starts that text: its list is refused unless
-	// it reads as `name = value` pairs up to the query or data clause.
-	if text, ok, err := OpaqueInsertQueryText(ast); err != nil {
-		return false, err
-	} else if ok {
-		toks, err := tokenizeRaw(e, text)
-		if err != nil {
-			return false, err
-		}
-		if len(toks) > 0 && opaqueKeyword(toks[0]) && strings.EqualFold(toks[0].Text, "SETTINGS") {
-			if _, _, pairs := parseSettingAssignments(toks, 1); !pairs {
-				return true, nil
-			}
-		}
-	}
 	if kind == NodeCommand {
 		if refused, err := metadataCommand(e, sql); err != nil || refused {
 			return refused, err
@@ -154,6 +138,20 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	for _, text := range opaque {
 		if refused, err := opaqueTextCallsReader(e, text); err != nil || refused {
 			return refused, err
+		}
+	}
+	// A refused setting without a value in text the parser keeps as text.
+	// Polyglot splits an ALTER at every comma, so the raw actions are also
+	// read joined, which makes a settings list after an action whole again.
+	valueless := opaque
+	if raws, err := OpaqueAlterTexts(ast); err != nil {
+		return false, err
+	} else if len(raws) > 1 {
+		valueless = append(valueless[:len(valueless):len(valueless)], strings.Join(raws, ", "))
+	}
+	for _, text := range valueless {
+		if _, hit, err := ValuelessRefusedSettingInText(e, text); err != nil || hit {
+			return hit, err
 		}
 	}
 	// USE / SHOW … FROM, and the `… DATABASE <name>` statements (CREATE,
@@ -484,7 +482,8 @@ func metadataNameInText(e Engine, sql string) (bool, error) {
 // (SettingsBackstop), a setting name that needs decoding
 // (SettingsEscapeBackstop) and a session SET statement, where a refused name
 // without a value is read too (valuelessRefusedInSet). A value-less name in
-// a SETTINGS clause is read from the parse instead (ValuelessRefusedSetting).
+// a SETTINGS clause is read from the parse (ValuelessRefusedSetting), and in
+// text the parser keeps as text by ValuelessRefusedSettingInText.
 func metadataSettingAssigned(e Engine, sql string) bool {
 	if _, hit := SettingsBackstop(e, sql); hit || SettingsEscapeBackstop(e, sql) {
 		return true
