@@ -1090,3 +1090,133 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		}
 	}
 }
+
+// An assigned refused setting is read from the settings lists of the parse,
+// so a condition or a column list that only looks like `settings … name =`
+// is none; a statement the parser keeps as text is read as tokens. The query
+// behind `INSERT INTO t (cols) SETTINGS …` is parsed on its own, which also
+// tells a column named format from a FORMAT clause.
+func TestStaticMetadataAccess_AssignedSettingFromTheParse(t *testing.T) {
+	svc := metadataService(t)
+	both := func(sql string) []*pb.RewriteSQLRequest {
+		return []*pb.RewriteSQLRequest{{Sql: sql, RefuseMetadataAccess: true}, sentioRequest(sql, true)}
+	}
+	for _, sql := range []string{
+		"SELECT a FROM Transfer WHERE settings = 1 AND user_dialect = 2",
+		"SELECT a FROM Transfer WHERE settings = 1 AND sql_dialect = 2",
+		"SELECT a FROM Transfer WHERE settings = 1 AND dynamic_disk_allow_x = 2",
+		"SELECT a FROM Transfer WHERE settings = 1 AND enable_streaming_queries = 2",
+		"SELECT settings, database = 'x' FROM Transfer",
+		"SELECT a FROM Transfer GROUP BY a HAVING settings = 1 AND format = 'x'",
+		"SELECT a FROM Transfer ORDER BY settings, user_dialect = 1",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM Transfer WHERE settings = 1 AND user_dialect = 2",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT settings cfg, user_dialect FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM settings s, user_dialect",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg, user_dialect FROM Transfer",
+		"CREATE VIEW v (settings UInt8, user_dialect UInt8, PROJECTION p (SELECT settings cfg, user_dialect)) AS SELECT settings, user_dialect FROM Transfer",
+	} {
+		for _, req := range append(both(sql), &pb.RewriteSQLRequest{Sql: sql}) {
+			if resp := rewriteReq(t, svc, req); resp.GetCode() != pb.RewriteCode_Success {
+				t.Errorf("%q (%d options, flag %v): got %v %q, want Success", sql, len(req.GetOptions()), req.GetRefuseMetadataAccess(), resp.GetCode(), resp.GetMessage())
+			}
+		}
+	}
+	refused := []string{
+		"SELECT a FROM Transfer WHERE settings = 1 SETTINGS user_dialect = 2",
+		"SELECT a FROM Transfer SETTINGS SQL_a.values = 1, additional_table_filters = {'a': 'b'}",
+		"SELECT a FROM (SELECT a FROM Transfer SETTINGS max_threads = 1, database = 'x')",
+		"SELECT 1 UNION ALL SELECT a FROM Transfer SETTINGS format = 'x'",
+		"SELECT 1 AS select SETTINGS select = 'x'",
+		"SELECT a FROM Transfer SETTINGS enable_analyzer = 0",
+		"SELECT a FROM Transfer SETTINGS max_threads = 1, allow_experimental_analyzer = 0x1",
+		"INSERT INTO Transfer SETTINGS database = 'x' VALUES (1)",
+		"INSERT INTO Transfer SELECT a FROM Transfer SETTINGS max_threads = 1, order = 'x'",
+		"INSERT INTO Transfer (a) SETTINGS database = 'x' VALUES (1)",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, user_dialect = 1 SELECT a FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS user_dialect SELECT a FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM Transfer SETTINGS database = 'x'",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM (SELECT a FROM Transfer SETTINGS enable_streaming_queries)",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg FROM system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg FROM Transfer SETTINGS user_dialect = 1",
+		"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192, database = 'x'",
+		"CREATE TABLE n ENGINE = Memory AS SELECT a FROM Transfer SETTINGS SQL_a.b = 1, filter = 'x'",
+		"CREATE VIEW v (a UInt8) AS SELECT a FROM Transfer SETTINGS profile = 'x'",
+		"EXPLAIN SELECT a FROM Transfer SETTINGS database = 'x'",
+		"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS max_threads = 1, database = 'x'",
+		"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS enable_analyzer = 0x1",
+		"SET max_threads = 1, database = 'x'",
+	}
+	// Every other item shape of a list in front of an assigned refused name.
+	for _, item := range []string{"max_threads=1", "max_threads == 1", "max_threads = -1", "max_threads = 0x2", "max_threads = DEFAULT",
+		"log_comment = $$hi$$", "final", "`max_threads` = 1", "SQL_a.b = 1", "SQL_a.b.c = 1", "`SQL_a`.`b` = 1", "SQL_a . b = 1",
+		"/* c */ max_threads = 1 /* c */", "http_response_headers = {'a': 'b'}", "max_threads = {n:UInt64}",
+		"SQL_a.values = 1", "SQL_a.with = 1", "SQL_a.select.b = 1", "SQL_a.format.b = 1", "SQL_a.settings = 1", "SQL_a.1b = 1",
+		"SQL_x = NULL", "SQL_x = +1", "SQL_x = -inf", "SQL_x = x'41'"} {
+		refused = append(refused,
+			"SELECT a FROM Transfer SETTINGS "+item+", additional_table_filters = {'a': 'b'}",
+			"SELECT a FROM Transfer SETTINGS user_dialect = 1, "+item,
+			"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS "+item+", database = 'x'",
+			"EXPLAIN SELECT a FROM Transfer SETTINGS "+item+", database = 'x'")
+	}
+	for _, sql := range refused {
+		for _, req := range both(sql) {
+			if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
+				t.Errorf("%q (%d options): got Success %q, want a refusal", sql, len(req.GetOptions()), resp.GetSqlAfterRewrite())
+			}
+		}
+	}
+	// Still refused, in text the parser keeps as text only: a condition after
+	// a column named settings that reads like an assignment.
+	for _, sql := range []string{
+		"EXPLAIN SELECT a FROM Transfer WHERE settings = 1 AND user_dialect = 2",
+		"ALTER TABLE Transfer DELETE WHERE settings = 1 AND user_dialect = 2",
+		// The query behind the INSERT's list does not parse on its own (the
+		// parser takes a word spelled settings or format after a comma for
+		// the clause), so it stays text.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a, settings, user_dialect = 1 FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a, format cfg, user_dialect FROM Transfer",
+	} {
+		if resp := rewriteReq(t, svc, both(sql)[0]); resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success; the pinned refusal is gone, update this test", sql)
+		}
+	}
+}
+
+// A session SET is a list from its first word on, also behind PARALLEL WITH:
+// a refused setting without a value is refused in each such list.
+func TestStaticMetadataAccess_ValuelessSettingInSet(t *testing.T) {
+	svc := metadataService(t)
+	const b = "enable_streaming_queries"
+	for _, sql := range []string{
+		"SET s3_allow_server_credentials_in_user_queries PARALLEL WITH SET max_threads = 1",
+		"SET allow_settings_after_format_in_insert PARALLEL WITH SET max_threads = 1",
+		"SET max_threads = 1, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET SQL_a.b = 1, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET SQL_a.values = 1, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET SQL_a.format.b = 1, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET http_response_headers = {'a': 'b'}, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET final, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET max_threads == 1, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET max_threads = DEFAULT, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET log_comment = $$hi$$, " + b + " PARALLEL WITH SET max_threads = 1",
+		"SET max_threads = 1 PARALLEL WITH SET s3_allow_server_credentials_in_user_queries",
+		"SET max_threads = 1 PARALLEL WITH SET s3_allow_server_credentials_in_user_queries, max_threads = 1",
+		"SET max_threads = 1 PARALLEL WITH SET s3_allow_server_credentials_in_user_queries = 1",
+		"SET " + b + " PARALLEL WITH SELECT 1",
+		"SET " + b,
+		"SET " + b + ", max_threads = 1",
+		"SET max_threads = 1, " + b + ", max_block_size = 2",
+	} {
+		for _, req := range []*pb.RewriteSQLRequest{{Sql: sql, RefuseMetadataAccess: true}, sentioRequest(sql, true)} {
+			if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
+				t.Errorf("%q (%d options): got Success %q, want a refusal", sql, len(req.GetOptions()), resp.GetSqlAfterRewrite())
+			}
+		}
+	}
+	for _, sql := range []string{"SET max_threads = 1", "SET max_threads = 1, max_block_size = 2", "SET log_comment = '" + b + "'"} {
+		if resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: sql, RefuseMetadataAccess: true}); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}

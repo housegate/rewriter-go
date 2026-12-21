@@ -299,25 +299,82 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 // set operation or an INSERT ("settings") and to the storage clause of a
 // CREATE TABLE or materialized view ("settings_property"); a value-less item
 // is a bare column node there. A refused name the server accepts bare
-// (valuelessSettingRejected excludes the others) is reported, and so is a
-// quoted name with a backslash, which the server decodes and Polyglot does
-// not.
+// (valuelessSettingRejected excludes the others) is reported. The parse has
+// already decoded the escapes of a quoted name; a name that still holds a
+// backslash is refused as a safeguard, though no known spelling needs it.
 func ValuelessRefusedSetting(ast AST) (name string, hit bool, err error) {
-	var root any
-	if err := json.Unmarshal(ast, &root); err != nil {
-		return "", false, fmt.Errorf("engine: decode value-less settings: %w", err)
+	items, err := parsedSettingsItems(ast)
+	if err != nil {
+		return "", false, err
 	}
-	check := func(list []any) {
-		for _, item := range list {
-			m, _ := item.(map[string]any)
-			col, ok := m["column"].(map[string]any)
-			if !ok || col["table"] != nil || hit {
+	for _, item := range items {
+		col, ok := item["column"].(map[string]any)
+		if !ok || col["table"] != nil {
+			continue
+		}
+		n := identName(col["name"])
+		if SQLBearingSetting(n) && !valuelessSettingRejected[strings.ToLower(n)] || strings.Contains(n, "\\") {
+			return n, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// AssignedRefusedSetting reports the first refused setting assigned (`name =
+// value`) in a settings list of a parsed statement, the lists of
+// ValuelessRefusedSetting: a SQL-bearing name whatever its value, or an
+// analyzer switch whose value is not a true literal (SettingRefused). It is
+// the assignment rule for a statement the parser models, where `settings = 1
+// AND user_dialect = 2` in a WHERE clause is a condition and no list. A
+// dotted name (`SQL_a.b`, `SQL_a.values`) is a custom setting and no refused
+// name. An item of any other shape is reported with an empty name (fail
+// closed).
+func AssignedRefusedSetting(ast AST) (name string, hit bool, err error) {
+	items, err := parsedSettingsItems(ast)
+	if err != nil {
+		return "", false, err
+	}
+	for _, item := range items {
+		if _, bare := item["column"]; bare && len(item) == 1 {
+			continue // a value-less item
+		}
+		eq, _ := item["eq"].(map[string]any)
+		left, _ := eq["left"].(map[string]any)
+		if eq == nil || len(item) != 1 || len(left) != 1 {
+			return "", true, nil
+		}
+		var n string
+		if col, ok := left["column"].(map[string]any); ok {
+			if col["table"] != nil {
 				continue
 			}
-			n := identName(col["name"])
-			if SQLBearingSetting(n) && !valuelessSettingRejected[strings.ToLower(n)] || strings.Contains(n, "\\") {
-				name, hit = n, true
-			}
+			n = identName(col["name"])
+		} else if _, dotted := left["dot"]; dotted {
+			continue
+		} else if n = identName(left["identifier"]); n == "" {
+			return "", true, nil
+		}
+		if SettingRefused(SettingAssignment{Name: n, TrueLiteral: trueLiteralNode(eq["right"])}) {
+			return n, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// parsedSettingsItems returns, in no particular order, the items of every
+// settings list of a parsed statement: the "settings" list Polyglot attaches
+// to a query, a subquery, an arm of a set operation or an INSERT, and the
+// "settings_property" of a CREATE TABLE or materialized view.
+func parsedSettingsItems(ast AST) ([]map[string]any, error) {
+	var root any
+	if err := json.Unmarshal(ast, &root); err != nil {
+		return nil, fmt.Errorf("engine: decode settings lists: %w", err)
+	}
+	var items []map[string]any
+	add := func(list []any) {
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			items = append(items, m)
 		}
 	}
 	var walk func(node any)
@@ -326,12 +383,12 @@ func ValuelessRefusedSetting(ast AST) (name string, hit bool, err error) {
 		case map[string]any:
 			for k, v := range n {
 				if list, ok := v.([]any); ok && k == "settings" {
-					check(list)
+					add(list)
 					continue
 				}
 				if prop, ok := v.(map[string]any); ok && k == "settings_property" {
 					list, _ := prop["expressions"].([]any)
-					check(list)
+					add(list)
 				}
 				walk(v)
 			}
@@ -342,7 +399,7 @@ func ValuelessRefusedSetting(ast AST) (name string, hit bool, err error) {
 		}
 	}
 	walk(root)
-	return name, hit, nil
+	return items, nil
 }
 
 // ValuelessRefusedSettingInText is the value-less rule for text the parser
@@ -350,21 +407,29 @@ func ValuelessRefusedSetting(ast AST) (name string, hit bool, err error) {
 // statement, the raw actions of an ALTER, the query text after an INSERT
 // column list — where there is no parse to ask (ValuelessRefusedSetting). It
 // reads every settings list of the text on its own
-// (settingsKeywordOpensAList, valuelessRefusedSetting). In such text a
+// (settingsKeywordOpensAList, valuelessRefusedSetting), the list of a session
+// SET included, also where the SET follows PARALLEL WITH. In such text a
 // column, alias or table named settings cannot be told from the clause
 // keyword, so a run of names after one that reads exactly like a settings
 // list and ends in a refused name is refused too. A tokenizer failure is an
 // error the caller refuses.
 func ValuelessRefusedSettingInText(e Engine, text string) (name string, hit bool, err error) {
-	if !strings.Contains(strings.ToUpper(text), "SETTINGS") {
+	if !strings.Contains(strings.ToUpper(text), "SET") {
 		return "", false, nil
 	}
 	toks, err := tokenizeRaw(e, text)
 	if err != nil {
 		return "", false, err
 	}
-	for i, tok := range toks {
-		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") && settingsKeywordOpensAList(toks, i) {
+	word := func(i int, w string) bool {
+		return i >= 0 && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, w)
+	}
+	for i := range toks {
+		// A list follows a SETTINGS keyword, and the SET that starts the
+		// text or a statement chained to it with PARALLEL WITH.
+		opens := word(i, "SETTINGS") && settingsKeywordOpensAList(toks, i) ||
+			word(i, "SET") && (i == 0 || word(i-1, "WITH") && word(i-2, "PARALLEL"))
+		if opens {
 			if name, hit := valuelessRefusedSetting(toks[i+1:]); hit {
 				return name, true, nil
 			}
@@ -501,27 +566,6 @@ func settingsItemEnds(toks []rawToken, i int) bool {
 	case "FORMAT", "UNION", "INTERSECT", "EXCEPT", "INTO", "PARALLEL", "SETTINGS",
 		"SELECT", "WITH", "VALUES", "COMMENT", "AS", "EMPTY":
 		return true
-	}
-	return false
-}
-
-// valuelessRefusedInSet is the same rule for a session SET statement, which
-// Polyglot keeps as text. toks start at the SET keyword, so the whole
-// statement is the list: a bare refused name standing alone between the
-// list's separators (SET or a comma before it, a comma, a semicolon or the
-// end after it) is a value-less item.
-func valuelessRefusedInSet(toks []rawToken) bool {
-	for i := 1; i < len(toks); i++ {
-		tok := toks[i]
-		if i > 1 && toks[i-1].TokenType != "COMMA" || isStringLiteralToken(tok) {
-			continue
-		}
-		if i+1 < len(toks) && toks[i+1].TokenType != "COMMA" && toks[i+1].TokenType != "SEMICOLON" {
-			continue
-		}
-		if SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
-			return true
-		}
 	}
 	return false
 }

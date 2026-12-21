@@ -196,6 +196,96 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 	return start, len(sql), true
 }
 
+// opaqueInsertQuery finds the query in the opaque text of an INSERT whose
+// column list is followed by SETTINGS (opaqueInsertTextStart gave start, the
+// offset of that keyword): toks[first] is the keyword, toks[next] the SELECT
+// or WITH that ends its list, and query the parse of sql from there on. ok is
+// true only when that text parses on its own, in full, as a query that
+// carries no FORMAT clause. The parser then answers for it what tokens
+// cannot: whether a word spelled format or settings in it is a name.
+func opaqueInsertQuery(e Engine, sql string, toks []rawToken, start int) (first, next int, query AST, ok bool) {
+	first = -1
+	for i, tok := range toks {
+		if tok.Span.Start == start {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return 0, 0, nil, false
+	}
+	_, next, ok = parseSettingAssignments(toks, first+1)
+	if !ok || next >= len(toks) || !settingsListEnd(toks[next]) || toks[next].TokenType == "FORMAT" {
+		return 0, 0, nil, false
+	}
+	text := sql[toks[next].Span.Start:]
+	query, err := e.ParseOne(text)
+	if err != nil {
+		return 0, 0, nil, false
+	}
+	if kind, err := NodeKind(query); err != nil || (kind != NodeSelect && kind != NodeUnion && kind != NodeIntersect && kind != NodeExcept) || astHasFormatClause(query) {
+		return 0, 0, nil, false
+	}
+	if CheckParsedInFull(e, text, query) != nil {
+		return 0, 0, nil, false
+	}
+	return first, next, query, true
+}
+
+// opaqueInsertQueryTokens returns the tokens of sql with the opaque INSERT
+// text that starts at byte offset start tokenized on its own. Inside an
+// INSERT the tokenizer keeps whatever follows a word spelled format and the
+// name after it as one data token, also where the word is a column of the
+// insert's query (`… (cols) SETTINGS x = 1 SELECT format cfg FROM t`). ok is
+// true only when the parser reads that query without a FORMAT clause
+// (opaqueInsertQuery), so the word is a name and the text is SQL to its end.
+// Otherwise the caller keeps the tokens it has, which end at the format name.
+func opaqueInsertQueryTokens(e Engine, sql string, toks []rawToken, start int) ([]rawToken, bool) {
+	first, _, _, ok := opaqueInsertQuery(e, sql, toks, start)
+	if !ok {
+		return nil, false
+	}
+	text, err := tokenizeRaw(e, sql[start:])
+	if err != nil {
+		return nil, false
+	}
+	out := append([]rawToken(nil), toks[:first]...)
+	for _, tok := range text {
+		tok.Span.Start += start
+		tok.Span.End += start
+		out = append(out, tok)
+	}
+	return out, true
+}
+
+// astHasFormatClause reports a non-empty "format" field anywhere in ast: the
+// FORMAT clause Polyglot attaches to a query.
+func astHasFormatClause(ast AST) bool {
+	var root any
+	if err := json.Unmarshal(ast, &root); err != nil {
+		return true
+	}
+	found := false
+	var walk func(node any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			for k, v := range n {
+				if k == "format" && v != nil {
+					found = true
+				}
+				walk(v)
+			}
+		case []any:
+			for _, v := range n {
+				walk(v)
+			}
+		}
+	}
+	walk(root)
+	return found
+}
+
 // formatNameIsData reports a format name after which an INSERT's inline text
 // is data and not SQL: a name (never a bracket, a literal or an operator)
 // other than Values.

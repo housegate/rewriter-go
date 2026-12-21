@@ -124,7 +124,8 @@ func TestValuelessRefusedSettingFromTheParse(t *testing.T) {
 			check(strings.Replace(list, "%s", b+", "+item, 1), b)
 		}
 	}
-	// A quoted name with a backslash is decoded by the server only.
+	// The parse has decoded a quoted name's escapes; a name that still holds
+	// a backslash is refused as a safeguard.
 	check("SELECT 1 SETTINGS `enable_streaming\\_queries`", "enable_streaming\\_queries")
 	check("SELECT 1 SETTINGS `\\Nenable_streaming_queries`", b)
 	// No settings list, whatever the words are spelled like; a list without a
@@ -301,32 +302,49 @@ func TestSettingsBackstopNeedsAnAssignment(t *testing.T) {
 	}
 }
 
-// A session SET is text to the parser; the whole statement is the list, so a
-// bare refused name between its separators is a value-less item.
-func TestValuelessRefusedInSet(t *testing.T) {
+// A session SET is text to the parser and a list from its first word on. The
+// walk reads it like any kept text, also where the SET follows PARALLEL WITH
+// and where PARALLEL ends the list.
+func TestValuelessRefusedSettingInSet(t *testing.T) {
 	e := newTestEngine(t)
-	for sql, want := range map[string]bool{
-		"SET enable_streaming_queries":                          true,
-		"SET enable_streaming_queries;":                         true,
-		"SET max_threads = 1, enable_streaming_queries":         true,
-		"SET enable_streaming_queries, max_threads = 1":         true,
-		"SET max_threads = 1, user_dialect, max_block_size = 2": true,
-		"SET SQL_a.b = 1, enable_streaming_queries":             true,
-		"SET SQL_a.values = 1, enable_streaming_queries":        true,
-		"SET SQL_a.format.b = 1, `enable_streaming_queries`":    true,
-		"SET max_threads = 1":                                   false,
-		"SET max_threads = 1, max_block_size = 2":               false,
-		"SET log_comment = 'enable_streaming_queries'":          false,
-		"SET max_threads = 1, final":                            false,
-		"SET SQL_a.enable_streaming_queries = 1":                false,
-		"SET profile":                                           false,
+	const b = "enable_streaming_queries"
+	for sql, want := range map[string]string{
+		"SET " + b:                       b,
+		"SET " + b + ";":                 b,
+		"SET max_threads = 1, " + b:      b,
+		"SET " + b + ", max_threads = 1": b,
+		"SET max_threads = 1, user_dialect, max_block_size = 2":                                         "user_dialect",
+		"SET SQL_a.b = 1, " + b:                                                                         b,
+		"SET SQL_a.values = 1, " + b:                                                                    b,
+		"SET SQL_a.format.b = 1, `" + b + "`":                                                           b,
+		"SET " + b + " PARALLEL WITH SET max_threads = 1":                                               b,
+		"SET max_threads = 1, " + b + " PARALLEL WITH SET max_threads = 1":                              b,
+		"SET SQL_a.b = 1, " + b + " PARALLEL WITH SET max_threads = 1":                                  b,
+		"SET SQL_a.values = 1, " + b + " PARALLEL WITH SET max_threads = 1":                             b,
+		"SET SQL_a.format.b = 1, " + b + " PARALLEL WITH SET max_threads = 1":                           b,
+		"SET http_response_headers = {'a': 'b'}, " + b + " PARALLEL WITH SET max_threads = 1":           b,
+		"SET final, " + b + " PARALLEL WITH SET max_threads = 1":                                        b,
+		"SET max_threads == 1, " + b + " PARALLEL WITH SET max_threads = 1":                             b,
+		"SET max_threads = DEFAULT, " + b + " PARALLEL WITH SET max_threads = 1":                        b,
+		"SET log_comment = $$hi$$, " + b + " PARALLEL WITH SET max_threads = 1":                         b,
+		"SET max_threads = 1 PARALLEL WITH SET " + b:                                                    b,
+		"SET max_threads = 1 PARALLEL WITH SET " + b + ", max_threads = 1":                              b,
+		"SET max_threads = 1 PARALLEL WITH SET max_threads = 2 PARALLEL WITH SET max_threads = 3, " + b: b,
+		"SET " + b + " PARALLEL WITH SELECT 1":                                                          b,
+		"USE db1 PARALLEL WITH SET " + b:                                                                b,
+		"SET max_threads = 1":                                                                           "",
+		"SET max_threads = 1, max_block_size = 2":                                                       "",
+		"SET log_comment = '" + b + "'":                                                                 "",
+		"SET max_threads = 1, final":                                                                    "",
+		"SET SQL_a." + b + " = 1":                                                                       "",
+		"SET profile":                                                                                   "",
+		"SET max_threads = 1 PARALLEL WITH SET max_block_size = 2":                                      "",
+		"SELECT a AS set, " + b + " FROM t":                                                             "",
+		"SELECT set, " + b + " FROM t":                                                                  "",
+		"ALTER TABLE t UPDATE set = 1 WHERE " + b:                                                       "",
 	} {
-		toks, err := tokenizeRaw(e, sql)
-		if err != nil {
-			t.Fatalf("tokenize %q: %v", sql, err)
-		}
-		if got := valuelessRefusedInSet(toks); got != want {
-			t.Errorf("valuelessRefusedInSet(%q) = %v, want %v", sql, got, want)
+		if name, hit, err := ValuelessRefusedSettingInText(e, sql); err != nil || hit != (want != "") || name != want {
+			t.Errorf("ValuelessRefusedSettingInText(%q) = %q, %v, %v; want %q", sql, name, hit, err, want)
 		}
 	}
 }
