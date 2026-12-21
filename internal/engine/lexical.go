@@ -1500,6 +1500,7 @@ func opaqueSQLPrefixTokens(sql string) []string {
 // opaqueSQLTokens is opaqueSQLPrefixTokens with a caller-chosen token bound.
 func opaqueSQLTokens(sql string, maxTokens int) []string {
 	toks := make([]string, 0, 24)
+	var dollars dollarTags
 	for i := 0; i < len(sql) && len(toks) < maxTokens; {
 		switch {
 		case isOpaqueSQLSpace(sql[i]):
@@ -1565,8 +1566,8 @@ func opaqueSQLTokens(sql string, maxTokens int) []string {
 				break
 			}
 			toks = append(toks, "<QUOTED>")
-		case sql[i] == '$' && opaqueDollarStringStarts(sql, i):
-			i, _ = opaqueDollarStringEnd(sql, i)
+		case sql[i] == '$' && dollars.end(sql, i) > i:
+			i = dollars.end(sql, i)
 			toks = append(toks, "<QUOTED>")
 		case isOpaqueSQLWordPart(sql[i]):
 			// A word: letters, digits, `_` and `$`, as ClickHouse's lexer
@@ -1611,29 +1612,61 @@ func opaqueUnicodeQuoteEnd(sql string, start int) (int, bool) {
 	return len(sql), true
 }
 
-// opaqueDollarStringStarts reports a heredoc string at sql[start]: `$tag$`
-// with a later `$tag$` to close it. Without the closing tag ClickHouse reads
-// no string there, only a word holding `$`.
-func opaqueDollarStringStarts(sql string, start int) bool {
-	_, ok := opaqueDollarStringEnd(sql, start)
-	return ok
+// dollarTags finds heredoc strings in one statement: `$tag$ … $tag$`, the tag
+// made of letters, digits and `_` (possibly empty). Without a closing tag
+// ClickHouse reads no string there, only a word holding `$`. Every `$tag$`
+// spelling of the statement is indexed once, on the first lookup, so the
+// lookups together cost one pass over the statement however many unclosed
+// tags it holds; steps counts the bytes that pass visits.
+type dollarTags struct {
+	built bool
+	at    map[string][]int // every start offset of each `$tag$` spelling, ascending
+	steps int
 }
 
-func opaqueDollarStringEnd(sql string, start int) (int, bool) {
-	i := start + 1
-	for i < len(sql) && sql[i] != '$' && isOpaqueSQLWordPart(sql[i]) {
-		i++
+func (d *dollarTags) build(sql string) {
+	d.built = true
+	d.at = map[string][]int{}
+	for i := 0; i < len(sql); i++ {
+		d.steps++
+		if sql[i] != '$' {
+			continue
+		}
+		j := i + 1
+		for j < len(sql) && sql[j] != '$' && isOpaqueSQLWordPart(sql[j]) {
+			j++
+			d.steps++
+		}
+		if j < len(sql) && sql[j] == '$' {
+			d.at[sql[i:j+1]] = append(d.at[sql[i:j+1]], i)
+		}
+		// The next `$` to index is the one that ended this scan: it both
+		// closes this spelling and may open the next (`$a$b$`).
+		i = j - 1
 	}
-	if i >= len(sql) || sql[i] != '$' {
-		return start, false
+}
+
+// end returns the offset just past the heredoc that starts at sql[start], or
+// start when no heredoc starts there.
+func (d *dollarTags) end(sql string, start int) int {
+	if !d.built {
+		d.build(sql)
 	}
-	delim := sql[start : i+1]
-	rest := sql[i+1:]
-	closeAt := strings.Index(rest, delim)
-	if closeAt < 0 {
-		return start, false
+	j := start + 1
+	for j < len(sql) && sql[j] != '$' && isOpaqueSQLWordPart(sql[j]) {
+		j++
 	}
-	return i + 1 + closeAt + len(delim), true
+	if j >= len(sql) || sql[j] != '$' {
+		return start
+	}
+	tag := sql[start : j+1]
+	offsets := d.at[tag]
+	// The closing tag is the first spelling that starts after the opening one.
+	k := sort.SearchInts(offsets, start+len(tag))
+	if k == len(offsets) {
+		return start
+	}
+	return offsets[k] + len(tag)
 }
 
 // isClickHouseUnicodeSpace reports the non-ASCII code points ClickHouse's

@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -1818,5 +1819,61 @@ func TestCommandClassIsAmbiguous(t *testing.T) {
 	}
 	if got, err := CommandClassIsAmbiguous(e, AST(`{"select":{}}`)); err != nil || got {
 		t.Errorf("a statement that is not a command: %v, %v", got, err)
+	}
+}
+
+// Heredoc detection indexes the statement's `$tag$` spellings once, so a
+// statement full of unclosed, distinct tags costs one pass, not one search of
+// the rest of the statement per tag. The bound is on the bytes the index
+// visits, and the index must agree with a search of the rest of the text.
+func TestDollarTagsAreIndexedOnce(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("ALTER TABLE db1.t UPDATE x = 1 WHERE ")
+	for i := 0; i < 8000; i++ {
+		fmt.Fprintf(&b, "$a%d$ ", i)
+	}
+	sql := b.String()
+	var d dollarTags
+	for i := 0; i < len(sql); i++ {
+		if sql[i] == '$' && d.end(sql, i) != i {
+			t.Fatalf("offset %d: an unclosed tag opened a heredoc", i)
+		}
+	}
+	if d.steps > 2*len(sql) {
+		t.Errorf("indexing %d bytes visited %d, want at most %d", len(sql), d.steps, 2*len(sql))
+	}
+	if got := classifyWriteCommand(sql); got != CmdAlterUpdate {
+		t.Errorf("classifyWriteCommand = %q, want %q", got, CmdAlterUpdate)
+	}
+
+	// The reference: the first occurrence of the same tag after the opening one.
+	naive := func(sql string, start int) int {
+		j := start + 1
+		for j < len(sql) && sql[j] != '$' && isOpaqueSQLWordPart(sql[j]) {
+			j++
+		}
+		if j >= len(sql) || sql[j] != '$' {
+			return start
+		}
+		tag := sql[start : j+1]
+		at := strings.Index(sql[j+1:], tag)
+		if at < 0 {
+			return start
+		}
+		return j + 1 + at + len(tag)
+	}
+	for _, sql := range []string{
+		"", "$", "$$", "$$$", "$$$$", "$$ x $$", "$a$ x $a$", "$a$ x $b$ y $a$ z $b$", "$a$b$ x $a$b$", "$a$a$",
+		"a$$ x $$ y $$", "$a $a$ x $a$", "$1$ $1$ $1$", "$_$$_$", "$a$$a$$a$", "x $é$ y $é$", "$a$ $$ $a$ $$",
+	} {
+		var d dollarTags
+		for i := 0; i < len(sql); i++ {
+			if sql[i] != '$' {
+				continue
+			}
+			if got, want := d.end(sql, i), naive(sql, i); got != want {
+				t.Errorf("%q at %d: end = %d, want %d", sql, i, got, want)
+			}
+		}
 	}
 }
