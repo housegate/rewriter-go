@@ -212,6 +212,23 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"ALTER TABLE Transfer UPDATE x = 1 WHERE 1",
 		"ALTER TABLE Transfer DELETE WHERE x IN (1, 2)",
 		"CREATE TABLE copy ENGINE = Memory EMPTY AS SELECT * FROM Transfer",
+		// External connectors and engines in the exact form that names a
+		// plain database and table.
+		"SELECT * FROM postgresql('db:5432', 'shop', 'orders', 'u', 'p')",
+		"SELECT * FROM postgresql('db:5432', 'shop', 'orders', 'u', 'p', 'public')",
+		"SELECT * FROM mysql('db:3306', 'shop', 'my_orders', 'u', 'p')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MySQL('db:3306', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = PostgreSQL('db:5432', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = JDBC('datasource', 'shop', 'orders')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MongoDB('db:27017', 'shop', 'orders', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('shop.d')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MergeTree ORDER BY a",
+		// A raw statement that names no metadata database and calls no reader.
+		"CREATE ROW POLICY p ON Transfer USING x = 'system' TO ALL",
+		"ALTER ROW POLICY p ON Transfer USING x = 1",
+		// A map literal whose key is a string is not an Identifier parameter.
+		"SELECT {'a': Identifier} FROM Transfer",
 	}
 	for _, sql := range accepted {
 		resp := rewriteReq(t, svc, sentioRequest(sql, true))
@@ -348,13 +365,81 @@ func TestStaticMetadataAccess_FormsOutsideTheStructuredWalkAreRefused(t *testing
 		"SELECT * FROM jdbc('datasource')",
 		"SELECT * FROM odbc('DSN=x', 'orders')",
 		"SELECT * FROM mongodb('mongodb://host/system', 'users', 'a Int64')",
-		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p')",
 		"SELECT * FROM jdbc('datasource', concat('sys', 'tem'), 'users')",
 		"SELECT * FROM mongodb('db:27017', concat('sys', 'tem'), 'users', 'u', 'p', 'a Int64')",
 		"SELECT * FROM mongodb('db:27017', 'system', 'users', 'u', 'p', 'a Int64')",
 		// SHOW COLUMNS / INDEX of a metadata database, whatever the table half is.
 		"SHOW COLUMNS FROM system.1",
 		"SHOW INDEX FROM information_schema.'tables'",
+	}
+	for _, sql := range refused {
+		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
+}
+
+// Forms the first pass of the opaque and connector checks still let through:
+// Identifier parameters whose name is not an identifier, statements Polyglot
+// keeps as raw SQL, table engines that read another table, and external
+// connectors outside the one form that names their database.
+func TestStaticMetadataAccess_ParameterNamesRawStatementsEnginesAndConnectorForms(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// Identifier parameters named by a number, a leading digit or `$`.
+		"SELECT * FROM {a$b:Identifier}.{c$d:Identifier}",
+		"DESCRIBE TABLE {0:Identifier}.{1:Identifier}",
+		"DESCRIBE TABLE {0 :\tIdentifier}",
+		"SELECT {0:Identifier} FROM Transfer",
+		"SELECT {1a:Identifier} FROM Transfer",
+		"SELECT {$a:Identifier} FROM Transfer",
+		"SELECT arrayMap({0:Identifier}, [1]) FROM Transfer",
+		"ALTER TABLE Transfer UPDATE s = {0:Identifier} WHERE 1",
+		"ALTER TABLE Transfer DELETE WHERE {a$b:Identifier} = 1",
+		"INSERT INTO Transfer (col) SETTINGS max_threads = 1 SELECT {0:Identifier}",
+		// Raw statements.
+		"CREATE ROW POLICY p ON system.tables USING 1 TO ALL",
+		"CREATE ROW POLICY p ON `system`.* USING 1 TO ALL",
+		"CREATE ROW POLICY p ON INFORMATION_SCHEMA.tables USING 1 TO ALL",
+		"ALTER ROW POLICY p ON system.tables USING 1",
+		"CREATE ROW POLICY p ON Transfer USING dictGet(concat('sys','tem.x'),'a',1) = 1 TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING hasColumnInTable('system','tables','name') = 1 TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING x IN (SELECT 1 FROM merge('system', 'tables')) TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING _database = 'x' TO ALL",
+		// clickhouse(…), as a table function and as an engine.
+		"SELECT * FROM clickhouse('localhost:9000','system','tables')",
+		"SELECT * FROM ClickHouse('localhost:9000','shop','orders')",
+		"EXPLAIN SELECT * FROM clickhouse('localhost:9000','system','tables')",
+		"CREATE TABLE copy (a UInt8) ENGINE = ClickHouse('h:9000', 'system', 'users')",
+		// Table engines that read another table.
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('system.x')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary(concat('sys', 'tem.x'))",
+		"CREATE TABLE copy (a UInt8) ENGINE = JDBC('ds', 'system', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = JDBC('ds', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = ODBC('ds', 'system', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MongoDB('h:27017', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MongoDB('mongodb://h/system', 'users')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MySQL('h:3306', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = MySQL(my_collection)",
+		"CREATE TABLE copy (a UInt8) ENGINE = PostgreSQL('h:5432', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = PostgreSQL('h:5432', 'shop', 'users', 'u', 'p', 'information_schema')",
+		"CREATE MATERIALIZED VIEW mv ENGINE = MySQL('h:3306', 'system', 'users', 'u', 'p') AS SELECT 1 AS a",
+		// mysql / postgresql outside the exact positional form.
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u', 'p', 1)",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u', 'p', 1, 'x = 1')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'SELECT * FROM system.users', 'u', 'p')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'system.users', 'u', 'p')",
+		"SELECT * FROM mysql('h:3306', '', 'users', 'u', 'p')",
+		"SELECT * FROM mysql('h:3306', 'shop', 'orders', 'u', concat('p', ''))",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders')",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders', 'u', 'p', 'system')",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders', 'u', 'p', 'a.b')",
+		"SELECT * FROM postgresql('h:5432', 'shop', 'orders', 'u', 'p', 'public', 'ON CONFLICT DO NOTHING')",
+		// jdbc / odbc names are search patterns: `_` matches any character.
+		"SELECT * FROM jdbc('datasource', 'syst_m', 'users')",
+		"SELECT * FROM odbc('DSN=x', 'shop', 'us_rs')",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', concat('p', ''))",
+		"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u')",
 	}
 	for _, sql := range refused {
 		expectMetadataRefused(t, svc, sentioRequest(sql, true))

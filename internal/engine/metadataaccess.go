@@ -32,8 +32,10 @@ func isMetadataDatabase(db string) bool {
 //     DESCRIBE FILESYSTEM CACHE;
 //   - a table function, table engine or CLICKHOUSE dictionary source whose
 //     database is not a static name outside those databases (the session
-//     database included); the short forms of jdbc / odbc and the URI form
-//     of mongodb name no database and are refused;
+//     database included); an external connector (mysql, postgresql, jdbc,
+//     odbc, mongodb; the engines of the same name) only in the exact
+//     positional form that names a plain database and table, and
+//     clickhouse(…) never (externalConnectorMayReachMetadata);
 //   - a string lookup whose name argument is not static, and a
 //     hasColumnInTable remote-host form;
 //   - a version() call and the deployment-identity calls and bare names
@@ -57,6 +59,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if IdentifierParameterInText(e, sql) {
 		return true, nil
 	}
+	if found, err := HasIdentifierParameter(ast); err != nil || found {
+		return found, err
+	}
 	if refused, err := metadataNameInText(e, sql); err != nil || refused {
 		return refused, err
 	}
@@ -65,8 +70,16 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return refused, err
 		}
 	}
+	if kind == NodeRaw {
+		// A statement Polyglot keeps as raw SQL (CREATE / ALTER ROW POLICY,
+		// …) has no structure to read: a metadata database named anywhere
+		// in it is refused, and its text is scanned like a command's.
+		if refused, err := metadataDatabaseInText(e, sql); err != nil || refused {
+			return refused, err
+		}
+	}
 	opaque := []string{sql}
-	if kind != NodeCommand {
+	if kind != NodeCommand && kind != NodeRaw {
 		if opaque, err = OpaqueStatementTexts(e, ast, sql); err != nil {
 			return false, err
 		}
@@ -107,9 +120,32 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		found := false
 		check := func(fn map[string]any, d namespaceRefDetail) {
 			args, _ := fn["args"].([]any)
-			if !found && namespaceMayReachMetadata(d.ref, len(args)) {
+			if !found && readerMayReachMetadata(d.ref, args) {
 				found = true
 			}
+		}
+		// A table function no namespace decoder models, and the ENGINE
+		// clauses, which the walk reports for Merge / Distributed / Buffer
+		// only: each engine is judged as the table function of its name.
+		names, err := CollectSourceFunctionNames(ast)
+		if err != nil {
+			return false, err
+		}
+		for _, name := range names {
+			if strings.EqualFold(name, "clickhouse") {
+				return true, nil
+			}
+		}
+		for _, call := range engineCalls(root) {
+			args, _ := call["args"].([]any)
+			if _, decided := externalConnectorMayReachMetadata(nameOf(call), args); decided {
+				check(call, namespaceRefDetail{ref: NamespaceRef{Source: NamespaceRefTableEngine, Name: nameOf(call)}})
+			} else if detail, reader := decodeNamespaceFunctionRefDetail(call); reader {
+				check(call, detail)
+			}
+		}
+		if found {
+			return true, nil
 		}
 		if err := walkStatementObjects(root, readSourceScope{}, readSourceVisitor{
 			table:     func(_, _ map[string]any, _ TableTarget) {},
@@ -137,32 +173,142 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	return found, err
 }
 
-// namespaceMayReachMetadata is the namespace half of ReadsMetadata: an IN
-// table operand is checked by CollectObjectRefs alone; a table function,
-// table engine or dictionary source must name a static database outside the
-// metadata databases. argCount is the call's argument count.
-func namespaceMayReachMetadata(ref NamespaceRef, argCount int) bool {
+// readerMayReachMetadata is the namespace half of ReadsMetadata for one
+// table function, table engine, dictionary source or IN table operand with
+// its call arguments: an external connector is judged by its exact form
+// (externalConnectorMayReachMetadata), everything else by its decoded
+// namespace.
+func readerMayReachMetadata(ref NamespaceRef, args []any) bool {
+	if ref.Source != NamespaceRefInTable {
+		if refuse, decided := externalConnectorMayReachMetadata(ref.Name, args); decided {
+			return refuse
+		}
+	}
+	return namespaceMayReachMetadata(ref)
+}
+
+// namespaceMayReachMetadata: an IN table operand is checked by
+// CollectObjectRefs alone; a table function, table engine or dictionary
+// source must name a static database outside the metadata databases.
+func namespaceMayReachMetadata(ref NamespaceRef) bool {
 	if isMetadataDatabase(ref.Target.DB) {
 		return true
 	}
 	if ref.Source == NamespaceRefInTable {
 		return false
 	}
-	switch strings.ToLower(ref.Name) {
-	case "jdbc", "odbc":
-		// Only f(datasource, database, table) names its database. The short
-		// form reads the datasource's default database, and its second
-		// argument may be a whole query: refused, as rewriter-grpc does.
-		if argCount != 3 {
-			return true
+	return ref.UsesCurrentDatabase || (ref.Target.DB == "" && !ref.Resolved)
+}
+
+// externalConnectorMayReachMetadata judges the foreign-connector table
+// functions and the table engines of the same name, which a loopback turns
+// into a (database, table) read of this server. decided=false for any other
+// name. Mirrors rewriter-grpc: only the positional form that names its
+// database is accepted, with every argument a string literal and the
+// database and table plain names (plainConnectorName); any other arity — a
+// named collection, a DSN or URI form, a query argument, trailing SQL such as
+// on_duplicate_clause / on_conflict — cannot show which database it reads and
+// is refused.
+//
+//	mysql(host:port, database, table, user, password)
+//	postgresql(host:port, database, table, user, password[, schema])
+//	jdbc / odbc(datasource, database, table)
+//	mongodb(host:port, database, collection, user, password[, …])
+//	clickhouse(…): refused in every form
+func externalConnectorMayReachMetadata(name string, args []any) (refuse, decided bool) {
+	literals := make([]string, len(args))
+	allLiteral := true
+	for i, arg := range args {
+		value, ok := literalStringArg(arg)
+		literals[i], allLiteral = value, allLiteral && ok
+	}
+	plainTarget := func(allowUnderscore bool) bool {
+		return allLiteral && len(literals) >= 3 && !isMetadataDatabase(literals[1]) &&
+			plainConnectorName(literals[1], allowUnderscore) && plainConnectorName(literals[2], allowUnderscore)
+	}
+	switch strings.ToLower(name) {
+	case "clickhouse":
+		return true, true
+	case "mysql":
+		return len(args) != 5 || !plainTarget(true), true
+	case "postgresql":
+		if len(args) != 5 && len(args) != 6 || !plainTarget(true) {
+			return true, true
 		}
+		// The schema, when present, qualifies the table in place of the database.
+		return len(args) == 6 && (!plainConnectorName(literals[5], true) || isMetadataDatabase(literals[5])), true
+	case "jdbc", "odbc":
+		// JDBC and ODBC pass both names to their column lookups as search
+		// patterns, where `_` matches any character.
+		return len(args) != 3 || !plainTarget(false), true
 	case "mongodb":
-		// The URI form carries its database inside the connection string.
-		if argCount < 6 {
-			return true
+		// A URI (`mongodb://…/db`) carries its database in the first argument.
+		if len(args) < 5 || !allLiteral || strings.Contains(literals[0], "://") {
+			return true, true
+		}
+		return isMetadataDatabase(literals[1]) || !plainConnectorName(literals[1], true), true
+	}
+	return false, false
+}
+
+// plainConnectorName reports a connector database or table argument that can
+// only be a name: non-empty, ASCII letters, digits, `$` and single `-` (and
+// `_` when allowed). A separator, quote, dot or non-ASCII byte could turn the
+// argument into a query, another schema, or the datasource's default database.
+func plainConnectorName(value string, allowUnderscore bool) bool {
+	if value == "" || strings.Contains(value, "--") {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '$', c == '-':
+		case c == '_' && allowUnderscore:
+		default:
+			return false
 		}
 	}
-	return ref.UsesCurrentDatabase || (ref.Target.DB == "" && !ref.Resolved)
+	return true
+}
+
+// engineCalls returns every ENGINE clause of a statement as a call node
+// ({"name": …, "args": […]}), the shape the table-function decoders read.
+func engineCalls(node any) []map[string]any {
+	var out []map[string]any
+	switch n := node.(type) {
+	case []any:
+		for _, child := range n {
+			out = append(out, engineCalls(child)...)
+		}
+	case map[string]any:
+		if property, ok := n["engine_property"].(map[string]any); ok {
+			outer, _ := property["this"].(map[string]any)
+			if anon, ok := outer["anonymous"].(map[string]any); ok {
+				holder, _ := anon["this"].(map[string]any)
+				args, _ := anon["expressions"].([]any)
+				out = append(out, map[string]any{"name": identName(holder["identifier"]), "args": args})
+			}
+		}
+		for _, key := range sortedMapKeys(n) {
+			out = append(out, engineCalls(n[key])...)
+		}
+	}
+	return out
+}
+
+// metadataDatabaseInText reports a metadata database named by any token of
+// sql other than a string literal.
+func metadataDatabaseInText(e Engine, sql string) (bool, error) {
+	toks, err := tokenizeRaw(e, sql)
+	if err != nil {
+		return false, err
+	}
+	for _, tk := range toks {
+		if !isStringLiteralToken(tk) && isMetadataDatabase(tk.Text) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // metadataNameInText reports, anywhere in sql, the `_database` virtual column
@@ -208,6 +354,9 @@ func opaqueTextCallsReader(e Engine, text string) (bool, error) {
 		}
 		if _, ok := canonicalCallableInName(name); ok {
 			continue // an IN-family call: its operand is CollectObjectRefs'
+		}
+		if strings.EqualFold(name, "clickhouse") {
+			return true, nil
 		}
 		if _, reader := decodeNamespaceFunctionRefDetail(map[string]any{"name": name}); reader {
 			return true, nil
