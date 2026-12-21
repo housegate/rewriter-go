@@ -56,6 +56,18 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// The inline data of an INSERT … FORMAT <name> is not SQL: the token
+	// scans below read the statement up to the format name only, as
+	// CheckParsedInFull does. FORMAT Values rows are expressions and stay.
+	if insertHasFormatClause(ast) {
+		tail, ok, err := insertFormatTail(e, sql)
+		if err != nil {
+			return false, err
+		}
+		if head := sql[:len(sql)-len(tail)]; ok && !strings.HasSuffix(strings.ToUpper(head), "VALUES") {
+			sql = head
+		}
+	}
 	if IdentifierParameterInText(e, sql) {
 		return true, nil
 	}
@@ -123,7 +135,7 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		found := false
 		check := func(fn map[string]any, d namespaceRefDetail) {
 			args, _ := fn["args"].([]any)
-			if !found && (readerMayReachMetadata(d.ref, args) || stringArgNamesMetadata(e, args)) {
+			if !found && readerMayReachMetadata(d, args) {
 				found = true
 			}
 		}
@@ -135,14 +147,17 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return false, err
 		}
 		for _, name := range names {
-			if strings.EqualFold(name, "clickhouse") {
+			// A reader the namespace decoder does not model as a table
+			// function (clickhouse, an engine name) cannot be judged by
+			// its arguments.
+			if _, modelled := decodeNamespaceFunctionRefDetail(map[string]any{"name": name}); !modelled && metadataReaderName(name) {
 				return true, nil
 			}
 		}
 		for _, call := range engineCalls(root) {
 			args, _ := call["args"].([]any)
-			if stringArgNamesMetadata(e, args) {
-				return true, nil
+			if !metadataReaderName(nameOf(call)) {
+				continue
 			}
 			if _, decided := externalConnectorMayReachMetadata(nameOf(call), args); decided {
 				check(call, namespaceRefDetail{ref: NamespaceRef{Source: NamespaceRefTableEngine, Name: nameOf(call)}})
@@ -164,13 +179,21 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return true, nil
 		}
 		for _, o := range collectStringLookupOccurrences(root) {
-			// The lookup's name is its first argument; the others are
-			// attribute names and keys.
-			if stringArgNamesMetadata(e, o.args[:1]) {
-				return true, nil
-			}
 			if o.call.Arg == "" {
 				return true, nil
+			}
+			// A name given as a string is lexed by ClickHouse, so it is
+			// read here only when it is spelled plainly: `name`, `db.name`,
+			// or hasColumnInTable's separate database.
+			if o.call.Literal {
+				name := o.call.Arg
+				if o.call.DB != "" {
+					name = o.call.DB
+				}
+				parts := strings.Split(name, ".")
+				if len(parts) > 2 || !plainNamespaceName(parts[0]) || !plainNamespaceName(parts[len(parts)-1]) {
+					return true, nil
+				}
 			}
 			if strings.HasPrefix(strings.ToLower(o.call.Function), "hascolumnintable") && len(o.args) != 3 {
 				return true, nil
@@ -189,26 +212,72 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 // its call arguments: an external connector is judged by its exact form
 // (externalConnectorMayReachMetadata), everything else by its decoded
 // namespace.
-func readerMayReachMetadata(ref NamespaceRef, args []any) bool {
-	if ref.Source != NamespaceRefInTable {
-		if refuse, decided := externalConnectorMayReachMetadata(ref.Name, args); decided {
+func readerMayReachMetadata(d namespaceRefDetail, args []any) bool {
+	if d.ref.Source != NamespaceRefInTable {
+		if refuse, decided := externalConnectorMayReachMetadata(d.ref.Name, args); decided {
 			return refuse
 		}
 	}
-	return namespaceMayReachMetadata(ref)
+	return namespaceMayReachMetadata(d)
 }
 
 // namespaceMayReachMetadata: an IN table operand is checked by
 // CollectObjectRefs alone; a table function, table engine or dictionary
-// source must name a static database outside the metadata databases.
-func namespaceMayReachMetadata(ref NamespaceRef) bool {
+// source must name a static database outside the metadata databases. A
+// database that comes from a string argument — the database slot, or the
+// part before the dot of a "db.name" string — must also be spelled plainly
+// (plainNamespaceName): ClickHouse lexes such a string as SQL, so with a
+// quote, whitespace or a comment in it ('"system"."x"', ' system.x ',
+// '/* . */ x', '/**/') the database it addresses is not the text before the
+// dot.
+func namespaceMayReachMetadata(d namespaceRefDetail) bool {
+	ref := d.ref
 	if isMetadataDatabase(ref.Target.DB) {
 		return true
 	}
 	if ref.Source == NamespaceRefInTable {
 		return false
 	}
+	fromIdentifier := ref.databaseIdentifier || d.databaseOrigin == namespaceValueIdentifier
+	if ref.Target.DB != "" && !fromIdentifier && !plainNamespaceName(ref.Target.DB) {
+		return true
+	}
 	return ref.UsesCurrentDatabase || (ref.Target.DB == "" && !ref.Resolved)
+}
+
+// plainNamespaceName reports a database, table or dictionary name written in
+// a string argument with ASCII letters, digits, `_` and `$` only: the one
+// spelling ClickHouse's lexer and a split on `.` read alike.
+func plainNamespaceName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$') {
+			return false
+		}
+	}
+	return true
+}
+
+// metadataReaderName reports a function or engine name whose call reads a
+// table by name: a string lookup, an external connector, a table function
+// the namespace decoder models, or a table engine that addresses another
+// table of this server. It is the one list behind both the structured ENGINE
+// check and the scan of text no structured walk reads.
+func metadataReaderName(name string) bool {
+	if IsStringLookup(name) {
+		return true
+	}
+	if _, decided := externalConnectorMayReachMetadata(name, nil); decided {
+		return true
+	}
+	if _, engine := tableEngineDatabaseArg(name); engine {
+		return true
+	}
+	_, reader := decodeNamespaceFunctionRefDetail(map[string]any{"name": name})
+	return reader
 }
 
 // externalConnectorMayReachMetadata judges the foreign-connector table
@@ -381,34 +450,10 @@ func metadataSettingAssigned(e Engine, sql string) bool {
 	return hit
 }
 
-// stringArgNamesMetadata reports a string literal among a reader or lookup
-// call's arguments that names a metadata database first. ClickHouse parses a
-// "[db.]name" string with its SQL lexer, so quotes, whitespace and comments
-// around the name are not part of it: '"system"."x"', ' system.x ' and
-// 'system/**/.x' all address system. The literal is therefore read through
-// the tokenizer; one it cannot tokenize is refused.
-func stringArgNamesMetadata(e Engine, args []any) bool {
-	for _, arg := range args {
-		value, ok := literalStringArg(arg)
-		if !ok {
-			continue
-		}
-		toks, err := tokenizeRaw(e, value)
-		if err != nil {
-			return true
-		}
-		if len(toks) > 0 && !isStringLiteralToken(toks[0]) && isMetadataDatabase(toks[0].Text) {
-			return true
-		}
-	}
-	return false
-}
-
 // opaqueTextCallsReader reports, in text no structured walk reads, a call —
-// a bare or quoted name directly followed by "(" — of a string-lookup
-// function (IsStringLookup) or of a table function that reads a table by
-// name (the functions decodeNamespaceFunctionRefDetail recognises). Their
-// arguments cannot be read reliably from text, so the call itself is refused.
+// a bare or quoted name directly followed by "(" — of a function or engine
+// that reads a table by name (metadataReaderName). Its arguments cannot be
+// read reliably from text, so the call itself is refused.
 func opaqueTextCallsReader(e Engine, text string) (bool, error) {
 	toks, err := tokenizeRaw(e, text)
 	if err != nil {
@@ -420,17 +465,7 @@ func opaqueTextCallsReader(e Engine, text string) (bool, error) {
 		if isStringLiteralToken(toks[i]) || toks[i+1].TokenType != "L_PAREN" {
 			continue
 		}
-		name := toks[i].Text
-		if IsStringLookup(name) {
-			return true, nil
-		}
-		if _, ok := canonicalCallableInName(name); ok {
-			continue // an IN-family call: its operand is CollectObjectRefs'
-		}
-		if strings.EqualFold(name, "clickhouse") {
-			return true, nil
-		}
-		if _, reader := decodeNamespaceFunctionRefDetail(map[string]any{"name": name}); reader {
+		if metadataReaderName(toks[i].Text) {
 			return true, nil
 		}
 	}

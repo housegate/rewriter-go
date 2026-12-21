@@ -239,8 +239,23 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"SELECT x.system FROM Transfer AS x",
 		"SELECT * FROM Transfer WHERE host = 'system.tables'",
 		"SELECT dictGet('sentio_proc_1.d', 'system', 1)",
-		"SELECT * FROM dictionary(' sentio_proc_1.d ')",
 		"CREATE ROW POLICY p ON Transfer USING x = 1 TO CURRENT_USER",
+		// Arguments that are not a database or "[db.]name" slot are data: a
+		// regex, a password, an address, a table that is named system.
+		"SELECT * FROM merge('sentio_proc_1', '^event_\\d+$')",
+		"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'pw\"1')",
+		"SELECT * FROM remote('localhost:9000', 'sentio_proc_1', 'system')",
+		"SELECT * FROM remote('system-ch:9000', 'sentio_proc_1', 't', 'u', 'p`\"/*x')",
+		"SELECT * FROM remote('system.internal:9000', sentio_proc_1.t)",
+		"CREATE TABLE copy (a UInt8) ENGINE = Merge('sentio_proc_1', '^e\\d$')",
+		"SELECT dictGet('sentio_proc_1.d', '/* . */ a', 1)",
+		// Inline data of an INSERT … FORMAT is not SQL.
+		"INSERT INTO Transfer FORMAT JSONEachRow\n{\"a\": 1}",
+		"INSERT INTO Transfer FORMAT JSONEachRow {\"a\": \"{0:Identifier} system.tables _database\"}",
+		"INSERT INTO Transfer FORMAT CSV\n1,2",
+		"INSERT INTO Transfer FORMAT CSV\nit's, system.tables",
+		"INSERT INTO Transfer FORMAT Native;",
+		"INSERT INTO Transfer FORMAT Values (1, 'a')",
 	}
 	for _, sql := range accepted {
 		resp := rewriteReq(t, svc, sentioRequest(sql, true))
@@ -534,4 +549,87 @@ func TestStaticMetadataAccess_ChokePoints(t *testing.T) {
 			t.Errorf("%q: a refusal echoes the input and acknowledges the flag", sql)
 		}
 	}
+}
+
+// The string check applies to the argument that names the database or the
+// "[db.]name" only, where it must be spelled plainly; engine-only readers are
+// refused in opaque text like the others; and an INSERT's statement part is
+// still judged when its inline data is not.
+func TestStaticMetadataAccess_ReaderSlotsEnginesAndInsertData(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// A "[db.]name" string whose dot is not a qualifier's, or whose
+		// database is not plainly spelled.
+		"SELECT * FROM loop('/* . */ query_log')",
+		"SELECT * FROM dictionary('/* . */ x')",
+		"SELECT * FROM dictionary('\"x.y\"')",
+		"SELECT * FROM dictionary('`x.y`')",
+		"SELECT * FROM remote('localhost:9000', '/* . */ query_log')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('/* . */ x')",
+		"SELECT dictGet('/* . */ x', 'a', 1)",
+		"SELECT dictGet('\"x.y\"', 'a', 1)",
+		"SELECT joinGet('a.b.c', 'a', 1)",
+		// A database slot that is empty, a comment, or not plainly spelled.
+		"SELECT * FROM remote('localhost:9000', '/**/', 'tables')",
+		"SELECT * FROM remote('localhost:9000', '', 'tables')",
+		"SELECT * FROM remote('localhost:9000', ' ', 'tables')",
+		"SELECT * FROM cluster('c', '-- x', 'tables')",
+		"SELECT * FROM merge('/**/', '^tables$')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Distributed('default', '/**/', 'query_log')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Buffer('/**/', 'query_log', 1, 1, 1, 1, 1, 1, 1)",
+		"SELECT hasColumnInTable('/**/', 'tables', 'name')",
+		// Engine-only readers in text no structured walk reads.
+		"REPLACE TABLE dummy (name String) ENGINE = ExternalDistributed('MySQL', '127.0.0.1:9004', 'system', 'users', 'u', 'p')",
+		"REPLACE TABLE dummy (name String) ENGINE = Distributed('default', 'system', 'users')",
+		"REPLACE TABLE dummy (name String) ENGINE = Distributed('default', 'shop', 'users')",
+		"REPLACE TABLE dummy (name String) ENGINE = Buffer('system', 'users', 1, 1, 1, 1, 1, 1, 1)",
+		"REPLACE TABLE dummy (name String) ENGINE = Merge('system', '^users$')",
+		"REPLACE TABLE dummy (name String) ENGINE = MySQL('h:3306', 'system', 'users', 'u', 'p')",
+		"REPLACE TABLE dummy (name String) ENGINE = Dictionary('system.x')",
+		"CREATE TABLE copy EMPTY AS dummy ENGINE = Distributed('default', 'system', 'users')",
+		"CREATE TABLE copy EMPTY AS dummy ENGINE = Buffer('system', 'users', 1, 1, 1, 1, 1, 1, 1)",
+		"SELECT * FROM distributed('default', 'system', 'users')",
+		// The statement part of an INSERT … FORMAT is still judged.
+		"INSERT INTO system.x FORMAT CSV\n1",
+		"INSERT INTO Transfer SETTINGS database = 'system' FORMAT CSV\n1",
+		"INSERT INTO Transfer FORMAT Values (version())",
+		"INSERT INTO Transfer FORMAT Values ((SELECT count() FROM system.tables))",
+	}
+	for _, sql := range refused {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+		if !resp.GetMetadataAccessRefusalApplied() {
+			t.Errorf("%q: metadata_access_refusal_applied not set", sql)
+		}
+	}
+	// A plain engine in the same statement kinds is not a reader.
+	for _, sql := range []string{"REPLACE TABLE dummy (name String) ENGINE = MergeTree ORDER BY name"} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}
+
+// The check runs again on the rewritten SQL, where a RemoteTableMap entry has
+// become remote(addr, database, table, user, password). Whatever the backend
+// address and credentials are spelled with, a mapped table stays readable.
+func TestStaticMetadataAccess_RemoteTableMapCredentialsAreNotJudged(t *testing.T) {
+	svc := metadataService(t)
+	for _, password := range []string{`pw"1`, "pw`1", `pw\1`, "pw/*1", "pw--1", "p'w", "system.x", " system ", ""} {
+		for _, addr := range []string{"system-ch:9000", "system.internal:9000", "chain-a:9000"} {
+			req := sentioRequest("SELECT * FROM `other.Transfer`", true)
+			remote := req.GetOptions()[2].GetTableNameArgs().GetStaticArgs().RemoteTableMap["other.Transfer"]
+			remote.Addr, remote.Password, remote.User = addr, password, `re"ad\er`
+			resp := rewriteReq(t, svc, req)
+			if resp.GetCode() != pb.RewriteCode_Success {
+				t.Errorf("addr %q password %q: got %v %q, want Success", addr, password, resp.GetCode(), resp.GetMessage())
+			}
+		}
+	}
+	// The mapped database is still judged.
+	req := sentioRequest("SELECT * FROM `other.Transfer`", true)
+	req.GetOptions()[2].GetTableNameArgs().GetStaticArgs().RemoteTableMap["other.Transfer"].Database = "system"
+	expectMetadataRefused(t, svc, req)
 }

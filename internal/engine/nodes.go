@@ -939,16 +939,23 @@ func decodeTableEngineNamespaceRef(property map[string]any) (NamespaceRef, bool)
 	nameHolder, _ := anon["this"].(map[string]any)
 	name := identName(nameHolder["identifier"])
 	args, _ := anon["expressions"].([]any)
-	var first int
-	switch strings.ToLower(name) {
-	case "remote", "distributed":
-		first = 1
-	case "merge", "buffer":
-		first = 0
-	default:
+	first, ok := tableEngineDatabaseArg(name)
+	if !ok {
 		return NamespaceRef{}, false
 	}
 	return decodeNamespacePair(NamespaceRefTableEngine, name, args, first), true
+}
+
+// tableEngineDatabaseArg returns, for a table engine that reads another table
+// of this server by (database, table), the index of its database argument.
+func tableEngineDatabaseArg(name string) (first int, ok bool) {
+	switch strings.ToLower(name) {
+	case "remote", "distributed":
+		return 1, true
+	case "merge", "buffer":
+		return 0, true
+	}
+	return 0, false
 }
 
 func decodeDictionarySourceNamespaceRef(property map[string]any) (NamespaceRef, bool) {
