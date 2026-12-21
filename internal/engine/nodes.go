@@ -631,7 +631,10 @@ func decodeNamespaceFunctionRefDetail(fn map[string]any) (namespaceRefDetail, bo
 		}
 		return decodeNamespacePairDetail(NamespaceRefTableFunction, name, args, 0), true
 	}
-	if strings.HasPrefix(lower, "mergetree") {
+	// The mergeTree* inspection table functions (mergeTreeIndex,
+	// mergeTreeProjection, …) take (database, table) first. The bare name is
+	// the MergeTree storage engine, which reads no other table.
+	if lower != "mergetree" && strings.HasPrefix(lower, "mergetree") {
 		return decodeNamespacePairDetail(NamespaceRefTableFunction, name, args, 0), true
 	}
 	// Foreign-connector table functions whose signature carries a

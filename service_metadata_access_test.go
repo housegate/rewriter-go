@@ -633,3 +633,56 @@ func TestStaticMetadataAccess_RemoteTableMapCredentialsAreNotJudged(t *testing.T
 	req.GetOptions()[2].GetTableNameArgs().GetStaticArgs().RemoteTableMap["other.Transfer"].Database = "system"
 	expectMetadataRefused(t, svc, req)
 }
+
+// A storage engine written with parentheses is not a reader call: MergeTree()
+// is the engine, not one of the mergeTree* inspection table functions, and
+// no other ordinary engine name is on the reader list. Each is accepted in a
+// CREATE TABLE, a materialized view and a REPLACE TABLE.
+func TestStaticMetadataAccess_OrdinaryEnginesWithParenthesesAreAccepted(t *testing.T) {
+	svc := metadataService(t)
+	for _, engine := range []string{
+		"MergeTree() ORDER BY a",
+		"ReplacingMergeTree(a) ORDER BY a",
+		"SummingMergeTree(a) ORDER BY a",
+		"AggregatingMergeTree() ORDER BY a",
+		"CollapsingMergeTree(a) ORDER BY a",
+		"VersionedCollapsingMergeTree(a, a) ORDER BY a",
+		"GraphiteMergeTree('rollup') ORDER BY a",
+		"ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}') ORDER BY a",
+		"ReplicatedReplacingMergeTree('/p', 'r', a) ORDER BY a",
+		"SharedMergeTree() ORDER BY a",
+		"Memory()",
+		"Log()",
+		"TinyLog()",
+		"StripeLog()",
+		"Null()",
+		"Set()",
+		"Join(ANY, LEFT, a)",
+		"S3('https://b.s3.amazonaws.com/k.csv', 'CSV')",
+		"File(CSV)",
+		"URL('http://h/x.csv', CSV)",
+		"Kafka('k:9092', 'topic', 'g', 'JSONEachRow')",
+		"EmbeddedRocksDB() PRIMARY KEY a",
+		"KeeperMap('/p') PRIMARY KEY a",
+		"GenerateRandom()",
+		"TimeSeries()",
+	} {
+		for _, sql := range []string{
+			"CREATE TABLE copy (a UInt8) ENGINE = " + engine,
+			"CREATE MATERIALIZED VIEW mv ENGINE = " + engine + " AS SELECT a FROM Transfer",
+			"REPLACE TABLE dummy (a UInt8) ENGINE = " + engine,
+		} {
+			if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+				t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+			}
+		}
+	}
+	// The inspection table functions of that prefix are still readers.
+	for _, sql := range []string{
+		"SELECT * FROM mergeTreeIndex('system', 'columns')",
+		"SELECT * FROM mergeTreeProjection(currentDatabase(), 't', 'p')",
+		"EXPLAIN SELECT * FROM mergeTreeIndex('sentio_proc_1', 't')",
+	} {
+		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
+}
