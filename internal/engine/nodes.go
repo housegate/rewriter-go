@@ -1385,7 +1385,7 @@ func walkInsertObjects(body map[string]any, parent readSourceScope, visitor read
 	if target, ok := body["function_target"].(map[string]any); ok {
 		if function, ok := target["function"].(map[string]any); ok {
 			if visitor.sourceFunction != nil {
-				visitor.sourceFunction(nameOf(function))
+				visitor.sourceFunction(functionName(function))
 			}
 			if detail, recognized := decodeNamespaceFunctionRefDetail(function); recognized &&
 				detail.ref.Source == NamespaceRefTableFunction && visitor.namespace != nil {
@@ -1475,7 +1475,7 @@ func walkCreateTableFunctionSource(node any, scope readSourceScope, visitor read
 		return rejectUnknownReadCarrier(identifierFunc, "CREATE AS table function")
 	}
 	if visitor.sourceFunction != nil {
-		visitor.sourceFunction(nameOf(function))
+		visitor.sourceFunction(functionName(function))
 	}
 	if detail, recognized := decodeNamespaceFunctionRefDetail(function); recognized &&
 		detail.ref.Source == NamespaceRefTableFunction && visitor.namespace != nil {
@@ -2358,7 +2358,7 @@ func walkTableSource(node any, scope readSourceScope, visitor readSourceVisitor)
 		}
 		if function, ok := n["function"].(map[string]any); ok {
 			if visitor.sourceFunction != nil {
-				visitor.sourceFunction(nameOf(function))
+				visitor.sourceFunction(functionName(function))
 			}
 			if detail, recognized := decodeNamespaceFunctionRefDetail(function); recognized &&
 				detail.ref.Source == NamespaceRefTableFunction {

@@ -229,6 +229,18 @@ func TestStaticMetadataAccess_OrdinaryReadsAreAccepted(t *testing.T) {
 		"ALTER ROW POLICY p ON Transfer USING x = 1",
 		// A map literal whose key is a string is not an Identifier parameter.
 		"SELECT {'a': Identifier} FROM Transfer",
+		// SHOW COLUMNS / INDEX with its modifiers is still judged by target.
+		"SHOW FULL COLUMNS FROM Transfer",
+		"SHOW EXTENDED FULL COLUMNS FROM Transfer",
+		"SHOW EXTENDED INDEX FROM Transfer",
+		// Ordinary settings, and names that only resemble the metadata databases.
+		"SELECT * FROM Transfer SETTINGS max_threads = 1",
+		"SET max_threads = 1",
+		"SELECT x.system FROM Transfer AS x",
+		"SELECT * FROM Transfer WHERE host = 'system.tables'",
+		"SELECT dictGet('sentio_proc_1.d', 'system', 1)",
+		"SELECT * FROM dictionary(' sentio_proc_1.d ')",
+		"CREATE ROW POLICY p ON Transfer USING x = 1 TO CURRENT_USER",
 	}
 	for _, sql := range accepted {
 		resp := rewriteReq(t, svc, sentioRequest(sql, true))
@@ -443,5 +455,83 @@ func TestStaticMetadataAccess_ParameterNamesRawStatementsEnginesAndConnectorForm
 	}
 	for _, sql := range refused {
 		expectMetadataRefused(t, svc, sentioRequest(sql, true))
+	}
+}
+
+// Positions and spellings the checks read through one rule each: a semicolon
+// ahead of the statement, a metadata database as a qualifier anywhere, a
+// "[db.]name" string argument as ClickHouse's lexer reads it, a deployment
+// identity name in a raw statement, ExternalDistributed, and the settings
+// that carry SQL or switch the database.
+func TestStaticMetadataAccess_ChokePoints(t *testing.T) {
+	svc := metadataService(t)
+	refused := []string{
+		// A semicolon ahead of the statement hides its head.
+		"; SHOW TABLES",
+		"; SHOW USERS",
+		"; USE system",
+		";; DESCRIBE FILESYSTEM CACHE 'x'",
+		// A metadata database as a qualifier, in any position.
+		"WITH system.users AS u SELECT 1 IN u",
+		"SELECT system.tables.name FROM Transfer",
+		"SELECT * FROM Transfer WHERE x IN (SELECT 1 FROM `system` . one)",
+		"GRANT SELECT ON system.* TO u",
+		"SELECT information_schema.tables.table_name FROM Transfer",
+		// "[db.]name" strings are lexed as SQL.
+		"SELECT * FROM dictionary('\"system\".\"x\"')",
+		"SELECT * FROM dictionary(' system.x ')",
+		"SELECT * FROM dictionary('system/**/.x')",
+		"SELECT * FROM dictionary('`system`.x')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Dictionary('\"system\".\"x\"')",
+		"SELECT * FROM remote('localhost:9000', '\"system\".\"tables\"')",
+		"SELECT * FROM remote('localhost:9000', ' system.tables ')",
+		"SELECT * FROM remote('localhost:9000', ' system ', 'tables')",
+		"SELECT * FROM loop('\"system\".\"one\"')",
+		"SELECT * FROM merge('\"system\"', '^tables$')",
+		"SELECT * FROM mergeTreeIndex(' system ', 'columns')",
+		"SELECT dictGet(' system.x ', 'a', 1)",
+		"SELECT dictGet('\"system\".x', 'a', 1)",
+		"SELECT joinGet('`system`.t', 'a', 1)",
+		"SELECT hasColumnInTable(' system ', 'tables', 'name')",
+		"CREATE TABLE copy ENGINE = Merge('\"system\"', '^query_log$')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Distributed('default', ' system ', 'query_log')",
+		"CREATE TABLE copy (a UInt8) ENGINE = Buffer('`system`', 'query_log', 1, 1, 1, 1, 1, 1, 1)",
+		// Deployment identity names in a raw statement.
+		"CREATE ROW POLICY p ON Transfer USING session_user = 'default' TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING current_user = 'default' TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING currentDatabase = 'x' TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING has(arrayMap(currentSchemas, [true]), 'x') TO ALL",
+		"CREATE ROW POLICY p ON Transfer USING currentUser() = 'default' TO ALL",
+		"ALTER ROW POLICY p ON Transfer USING SESSION_USER = 'default'",
+		// ExternalDistributed wraps the connector engines.
+		"CREATE TABLE copy (a UInt8) ENGINE = ExternalDistributed('MySQL', '127.0.0.1:9004', 'system', 'users', 'u', 'p')",
+		"CREATE TABLE copy (a UInt8) ENGINE = ExternalDistributed('PostgreSQL', my_collection)",
+		"CREATE TABLE copy (a UInt8) ENGINE = ExternalDistributed('MySQL', 'h:3306', 'shop', 'orders', 'u', 'p')",
+		// Settings that carry SQL, switch the database or the analyzer.
+		"SELECT * FROM Transfer SETTINGS additional_result_filter = '1 IN (SELECT count() FROM system.users)'",
+		"SELECT * FROM Transfer SETTINGS additional_table_filters = {'Transfer': '1 IN (SELECT 1 FROM system.users)'}",
+		"SELECT * FROM users SETTINGS database = 'system'",
+		"SELECT * FROM Transfer SETTINGS max_threads = 1, `database` = 'x'",
+		"SELECT * FROM Transfer SETTINGS select = '_database'",
+		"SELECT * FROM Transfer SETTINGS filter = 'x IN (SELECT 1 FROM t)'",
+		"SELECT * FROM Transfer SETTINGS dialect = 'kusto'",
+		"SELECT * FROM Transfer SETTINGS enable_analyzer = 0",
+		"SELECT * FROM (SELECT * FROM Transfer SETTINGS database = 'system')",
+		"INSERT INTO Transfer SETTINGS database = 'system' VALUES (1)",
+		"SET database = 'system'",
+		"SET DATABASE = 'system'",
+		"SET max_threads = 1, database = 'system'",
+		"SET additional_result_filter = 'x IN (SELECT 1 FROM system.users)'",
+		"SET enable_analyzer = 0",
+		"SET dialect = 'prql'",
+	}
+	for _, sql := range refused {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+		if resp.GetSqlAfterRewrite() != sql || !resp.GetMetadataAccessRefusalApplied() {
+			t.Errorf("%q: a refusal echoes the input and acknowledges the flag", sql)
+		}
 	}
 }

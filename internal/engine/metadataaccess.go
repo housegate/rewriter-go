@@ -65,6 +65,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if refused, err := metadataNameInText(e, sql); err != nil || refused {
 		return refused, err
 	}
+	if metadataSettingAssigned(e, sql) {
+		return true, nil
+	}
 	if kind == NodeCommand {
 		if refused, err := metadataCommand(e, sql); err != nil || refused {
 			return refused, err
@@ -120,7 +123,7 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		found := false
 		check := func(fn map[string]any, d namespaceRefDetail) {
 			args, _ := fn["args"].([]any)
-			if !found && readerMayReachMetadata(d.ref, args) {
+			if !found && (readerMayReachMetadata(d.ref, args) || stringArgNamesMetadata(e, args)) {
 				found = true
 			}
 		}
@@ -138,6 +141,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		}
 		for _, call := range engineCalls(root) {
 			args, _ := call["args"].([]any)
+			if stringArgNamesMetadata(e, args) {
+				return true, nil
+			}
 			if _, decided := externalConnectorMayReachMetadata(nameOf(call), args); decided {
 				check(call, namespaceRefDetail{ref: NamespaceRef{Source: NamespaceRefTableEngine, Name: nameOf(call)}})
 			} else if detail, reader := decodeNamespaceFunctionRefDetail(call); reader {
@@ -158,6 +164,11 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return true, nil
 		}
 		for _, o := range collectStringLookupOccurrences(root) {
+			// The lookup's name is its first argument; the others are
+			// attribute names and keys.
+			if stringArgNamesMetadata(e, o.args[:1]) {
+				return true, nil
+			}
 			if o.call.Arg == "" {
 				return true, nil
 			}
@@ -214,7 +225,7 @@ func namespaceMayReachMetadata(ref NamespaceRef) bool {
 //	postgresql(host:port, database, table, user, password[, schema])
 //	jdbc / odbc(datasource, database, table)
 //	mongodb(host:port, database, collection, user, password[, …])
-//	clickhouse(…): refused in every form
+//	clickhouse(…), ExternalDistributed(…): refused in every form
 func externalConnectorMayReachMetadata(name string, args []any) (refuse, decided bool) {
 	literals := make([]string, len(args))
 	allLiteral := true
@@ -227,7 +238,9 @@ func externalConnectorMayReachMetadata(name string, args []any) (refuse, decided
 			plainConnectorName(literals[1], allowUnderscore) && plainConnectorName(literals[2], allowUnderscore)
 	}
 	switch strings.ToLower(name) {
-	case "clickhouse":
+	case "clickhouse", "externaldistributed":
+		// ExternalDistributed('MySQL' | 'PostgreSQL', …) wraps the connector
+		// engines in another argument layout.
 		return true, true
 	case "mysql":
 		return len(args) != 5 || !plainTarget(true), true
@@ -311,7 +324,8 @@ func metadataDatabaseInText(e Engine, sql string) (bool, error) {
 	return false, nil
 }
 
-// metadataNameInText reports, anywhere in sql, the `_database` virtual column
+// metadataNameInText reports, anywhere in sql, a metadata database used as a
+// qualifier, a semicolon ahead of the statement, or the `_database` virtual column
 // (deploymentIdentityColumn) written as a bare or quoted name — in a
 // structured expression, a dotted reference (`t._database`) or opaque text
 // alike — or the asterisk_include_virtual_columns setting, which makes `*`
@@ -321,7 +335,19 @@ func metadataNameInText(e Engine, sql string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, tk := range toks {
+	// A semicolon ahead of the statement: Polyglot skips it, the head checks
+	// below (SHOW, USE, DESCRIBE) would read it as the statement's first word.
+	if len(toks) > 0 && toks[0].TokenType == "SEMICOLON" {
+		return true, nil
+	}
+	for i, tk := range toks {
+		// A metadata database used as a qualifier (`system.x`, `"system" .
+		// x`, `system.*`) anywhere in the statement, whatever the position
+		// or the statement kind: it can only be a table of that database, or
+		// a column of a source named like it.
+		if !isStringLiteralToken(tk) && isMetadataDatabase(tk.Text) && i+1 < len(toks) && toks[i+1].TokenType == "DOT" {
+			return true, nil
+		}
 		if !isNameTok(tk.TokenType) {
 			continue
 		}
@@ -330,6 +356,52 @@ func metadataNameInText(e Engine, sql string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// metadataSettingAssigned reports a setting the flag refuses, as
+// rewriter-grpc does for the same flag: a SQL-bearing, dialect,
+// database-switching or name-resolution setting whatever its value
+// (SQLBearingSetting — additional_result_filter and additional_table_filters
+// carry a query, `database` moves every unqualified name, `select` / `filter`
+// wrap the query in SQL text), and an analyzer switch that does not keep the
+// new analyzer on. It reads a SETTINGS clause anywhere in the statement
+// (SettingsBackstop), a setting name that needs decoding
+// (SettingsEscapeBackstop) and a session SET statement.
+func metadataSettingAssigned(e Engine, sql string) bool {
+	if _, hit := SettingsBackstop(e, sql); hit || SettingsEscapeBackstop(e, sql) {
+		return true
+	}
+	// A session SET: every `name =` of the statement is judged, including a
+	// name the tokenizer reads as a keyword (`SET database = …`).
+	toks, err := tokenizeRaw(e, sql)
+	if err != nil || len(toks) == 0 || !opaqueKeyword(toks[0]) || !strings.EqualFold(toks[0].Text, "SET") {
+		return false
+	}
+	_, hit := refusedSettingAssigned(toks[1:])
+	return hit
+}
+
+// stringArgNamesMetadata reports a string literal among a reader or lookup
+// call's arguments that names a metadata database first. ClickHouse parses a
+// "[db.]name" string with its SQL lexer, so quotes, whitespace and comments
+// around the name are not part of it: '"system"."x"', ' system.x ' and
+// 'system/**/.x' all address system. The literal is therefore read through
+// the tokenizer; one it cannot tokenize is refused.
+func stringArgNamesMetadata(e Engine, args []any) bool {
+	for _, arg := range args {
+		value, ok := literalStringArg(arg)
+		if !ok {
+			continue
+		}
+		toks, err := tokenizeRaw(e, value)
+		if err != nil {
+			return true
+		}
+		if len(toks) > 0 && !isStringLiteralToken(toks[0]) && isMetadataDatabase(toks[0].Text) {
+			return true
+		}
+	}
+	return false
 }
 
 // opaqueTextCallsReader reports, in text no structured walk reads, a call —
@@ -345,7 +417,7 @@ func opaqueTextCallsReader(e Engine, text string) (bool, error) {
 	for i := 0; i+1 < len(toks); i++ {
 		// Any token but a string literal can spell the name: `merge` lexes
 		// as a keyword, and a quoted identifier calls the same function.
-		if toks[i].TokenType == "STRING" || toks[i+1].TokenType != "L_PAREN" {
+		if isStringLiteralToken(toks[i]) || toks[i+1].TokenType != "L_PAREN" {
 			continue
 		}
 		name := toks[i].Text
@@ -379,7 +451,13 @@ func metadataCommand(e Engine, sql string) (bool, error) {
 		if len(words) == 3 {
 			break
 		}
-		words = append(words, strings.ToUpper(tk.Text))
+		word := strings.ToUpper(tk.Text)
+		// SHOW [EXTENDED] [FULL] COLUMNS / INDEX …: the modifiers stand
+		// before the kind, which is what the SHOW rule below reads.
+		if len(words) == 1 && words[0] == "SHOW" && (word == "EXTENDED" || word == "FULL") {
+			continue
+		}
+		words = append(words, word)
 	}
 	if len(words) == 0 {
 		return false, nil

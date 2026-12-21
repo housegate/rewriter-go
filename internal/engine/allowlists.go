@@ -341,8 +341,8 @@ func FirstDeploymentIdentityName(e Engine, ast AST, sql string) (name string, ok
 }
 
 // firstBareRefusedNameInOpaqueText scans the texts Polyglot leaves opaque
-// (FirstBareRefusedNameInText): the whole statement for a command node, raw
-// ALTER actions and view column-list items, and an INSERT's unstructured
+// (FirstBareRefusedNameInText): the whole statement for a command node or a
+// raw statement (CREATE / ALTER ROW POLICY, …), raw ALTER actions and view column-list items, and an INSERT's unstructured
 // query text.
 func firstBareRefusedNameInOpaqueText(e Engine, ast AST, sql string) (string, bool, error) {
 	var texts []string
@@ -350,7 +350,7 @@ func firstBareRefusedNameInOpaqueText(e Engine, ast AST, sql string) (string, bo
 	if err != nil {
 		return "", false, err
 	}
-	if kind == NodeCommand {
+	if kind == NodeCommand || kind == NodeRaw {
 		texts = append(texts, sql)
 	}
 	opaque, err := OpaqueStatementTexts(e, ast, sql)

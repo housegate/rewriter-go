@@ -276,12 +276,19 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 	if err != nil {
 		return "", false
 	}
-	seen := false
 	for i, tok := range toks {
-		if !seen {
-			seen = opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS")
-			continue
+		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") {
+			return refusedSettingAssigned(toks[i+1:])
 		}
+	}
+	return "", false
+}
+
+// refusedSettingAssigned reports the first refused setting assigned (`name =`)
+// among toks: a SQL-bearing name whatever its value, or an analyzer switch
+// whose value is not a true literal.
+func refusedSettingAssigned(toks []rawToken) (name string, hit bool) {
+	for i, tok := range toks {
 		// An assignment: the denylisted name must be followed by "=", so a
 		// column alias named settings / dialect is not a setting.
 		if tok.TokenType != "STRING" && SQLBearingSetting(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "EQ" {
