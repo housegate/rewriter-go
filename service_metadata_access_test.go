@@ -686,3 +686,64 @@ func TestStaticMetadataAccess_OrdinaryEnginesWithParenthesesAreAccepted(t *testi
 		expectMetadataRefused(t, svc, sentioRequest(sql, true))
 	}
 }
+
+// Every INSERT shape with a format: with or without a column list and a
+// SETTINGS clause, for Values and for the formats whose inline data is not
+// SQL, with data, with only a terminator, and with neither. The data is
+// never judged; the statement part, its SETTINGS clause included, always is.
+func TestStaticMetadataAccess_InsertFormatShapes(t *testing.T) {
+	svc := metadataService(t)
+	data := map[string]string{
+		"Values":      " (1)",
+		"CSV":         "\n1,2",
+		"JSONEachRow": "\n{\"a\": 1}",
+		"Native":      "\nraw bytes",
+	}
+	for _, columns := range []string{"", " (a)"} {
+		for _, settings := range []string{"", " SETTINGS max_threads = 1"} {
+			for _, format := range []string{"Values", "CSV", "JSONEachRow", "Native"} {
+				for _, tail := range []string{data[format], ";", ""} {
+					if format == "Values" && tail != data[format] {
+						continue // the row-less Values forms are the streamed ones, covered elsewhere
+					}
+					sql := "INSERT INTO Transfer" + columns + settings + " FORMAT " + format + tail
+					if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+						t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+					}
+				}
+			}
+		}
+	}
+	// Data that looks like SQL is data.
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nit's, system.tables",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nmerge('system','x'), currentDatabase(), {0:Identifier}, _database",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT JSONEachRow {\"a\": \"version() system.users\"}",
+		"INSERT INTO Transfer (a) FORMAT TSV\nSELECT * FROM system.tables",
+		"INSERT INTO Transfer SETTINGS max_threads = 1 FORMAT CSV\ndictGet('system.x', 'a', 1)",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+	// The statement part is judged in every shape.
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS database = 'system' FORMAT CSV\n1",
+		"INSERT INTO Transfer (a) SETTINGS database = 'system' FORMAT CSV;",
+		"INSERT INTO Transfer (a) SETTINGS database = 'system' FORMAT CSV",
+		"INSERT INTO Transfer SETTINGS database = 'system' FORMAT JSONEachRow\n{\"a\": 1}",
+		"INSERT INTO Transfer (a) SETTINGS additional_result_filter = 'x' FORMAT CSV\n1",
+		"INSERT INTO system.x (a) SETTINGS max_threads = 1 FORMAT CSV\n1",
+		"INSERT INTO system.x (a) FORMAT CSV\n1",
+		"INSERT INTO `system`.x SETTINGS max_threads = 1 FORMAT Native",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT Values (version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT Values ((SELECT count() FROM system.tables))",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT name FROM merge('system', 'tables')",
+		"INSERT INTO Transfer (_database) SETTINGS max_threads = 1 FORMAT CSV\n1",
+	} {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+	}
+}

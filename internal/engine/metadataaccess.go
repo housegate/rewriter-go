@@ -67,6 +67,22 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		if head := sql[:len(sql)-len(tail)]; ok && !strings.HasSuffix(strings.ToUpper(head), "VALUES") {
 			sql = head
 		}
+	} else if kind == NodeInsert {
+		// `INSERT INTO t (cols) SETTINGS … FORMAT <name> <data>`: Polyglot
+		// keeps everything from SETTINGS on, the data included, as the
+		// insert's opaque query text. The statement is cut at the format
+		// name and parsed again, so that text, which the checks below read
+		// from the tree, ends there too. The SETTINGS clause stays.
+		toks, err := tokenizeRaw(e, sql)
+		if err != nil {
+			return false, err
+		}
+		if _, end, ok := opaqueInsertTextStart(sql, ast, toks); ok && end < len(sql) {
+			sql = sql[:end]
+			if ast, err = e.ParseOne(sql); err != nil {
+				return false, err
+			}
+		}
 	}
 	if IdentifierParameterInText(e, sql) {
 		return true, nil
