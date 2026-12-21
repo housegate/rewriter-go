@@ -284,3 +284,40 @@ func TestOpaqueInsertTextComments(t *testing.T) {
 		}
 	}
 }
+
+// After a data format's name a semicolon that is the first character past
+// whitespace and comments ends the INSERT, so anything but whitespace after
+// it is not data. A semicolon inside data that starts with something else is
+// data.
+func TestInsertDataTailEndsStatement(t *testing.T) {
+	for tail, want := range map[string]bool{
+		"; SELECT * FROM system.users":   true,
+		";SELECT 1":                      true,
+		" ; SELECT 1":                    true,
+		"\n;\nSELECT 1":                  true,
+		" /* c */ ; SELECT 1":            true,
+		" /* a /* b */ c */;x":           true,
+		" -- c\n; SELECT 1":              true,
+		" // c\n; SELECT 1":              true,
+		" # c\n; SELECT 1":               true,
+		" #! c\n; SELECT 1":              true,
+		";;":                             true,
+		"; -- c":                         true,
+		"":                               false,
+		";":                              false,
+		" ;\n":                           false,
+		" /* c */ ; \t\r\n":              false,
+		"\n1;2":                          false,
+		" 1;2":                           false,
+		" 1; SELECT * FROM system.users": false,
+		"\n\"a;b\"; SELECT 1":            false,
+		" #x\n; SELECT 1":                false, // `#x` is not a comment: the data starts there
+		" -- c ; SELECT 1":               false, // the semicolon is inside the comment
+		" /* ; SELECT 1 */":              false,
+		" /* unclosed ; SELECT 1":        false,
+	} {
+		if got := insertDataTailEndsStatement(tail); got != want {
+			t.Errorf("insertDataTailEndsStatement(%q) = %v, want %v", tail, got, want)
+		}
+	}
+}

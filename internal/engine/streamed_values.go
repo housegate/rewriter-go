@@ -202,6 +202,46 @@ func formatNameIsData(name rawToken) bool {
 	return rawTableNameTok(name) && !formatNameIsValues(name)
 }
 
+// insertDataTailEndsStatement reports text after a data format's name whose
+// first character past whitespace and comments (`--`, `//`, `# `, nested
+// `/* */`) is a semicolon with something other than whitespace after it. A
+// semicolon there reads as the end of the INSERT, which would make the rest
+// a second statement; the tokenizer keeps all of it as one data token, so
+// nothing else would look at it. `FORMAT CSV;` alone, and a semicolon inside
+// data that starts with anything else (`FORMAT CSV 1;2`), are not reported:
+// ClickHouse's ParserInsertQuery takes everything after the name's trailing
+// blanks as data.
+func insertDataTailEndsStatement(tail string) bool {
+	for i := 0; i < len(tail); {
+		switch {
+		case strings.IndexByte(" \t\n\r\f\v", tail[i]) >= 0:
+			i++
+		case strings.HasPrefix(tail[i:], "--"), strings.HasPrefix(tail[i:], "//"),
+			strings.HasPrefix(tail[i:], "# "), strings.HasPrefix(tail[i:], "#!"):
+			for i < len(tail) && tail[i] != '\n' {
+				i++
+			}
+		case strings.HasPrefix(tail[i:], "/*"):
+			depth := 1
+			for i += 2; i < len(tail) && depth > 0; {
+				switch {
+				case strings.HasPrefix(tail[i:], "/*"):
+					depth++
+					i += 2
+				case strings.HasPrefix(tail[i:], "*/"):
+					depth--
+					i += 2
+				default:
+					i++
+				}
+			}
+		default:
+			return tail[i] == ';' && !isClickHouseInsertWhitespace(tail[i+1:])
+		}
+	}
+	return false
+}
+
 // formatNameIsValues reports a format name that is Values in any spelling.
 // ClickHouse reads the name as an identifier and looks the format up
 // case-insensitively, so `Values`, a quoted "Values" and vaLues all name the

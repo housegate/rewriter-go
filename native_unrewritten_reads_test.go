@@ -413,3 +413,54 @@ func TestTableRef_IdentifierParametersWithNonIdentifierNamesAreRefused(t *testin
 	acceptedAs(t, e, "dynamic", tablerefOpts(false), "SELECT {n:UInt8}, {'a': 1} FROM db1.o", "")
 	acceptedAs(t, e, "dynamic", tablerefOpts(false), "SELECT '{0:Identifier}' FROM db1.o", "")
 }
+
+// The inline data of an INSERT … FORMAT <name> is one opaque token to the
+// engine. A semicolon that opens it ends the INSERT, so text after that
+// semicolon would be a second statement nothing has read: refused in every
+// mode. Data that merely contains a semicolon is data.
+func TestInsertFormatSemicolonDoesNotHideASecondStatement(t *testing.T) {
+	e := newEngine(t)
+	modes := []struct {
+		name  string
+		opts  []*pb.RewriteOption
+		table string
+	}{
+		{"static", staticTableMapOpts(map[string]string{"db1.o": "p_o"}), "db1.o"},
+		{"dynamic", tablerefOpts(false), "db1.o"},
+		{"dynamic+si", tablerefOpts(true), "db1.o"},
+	}
+	for _, m := range modes {
+		for _, sql := range []string{
+			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV; SELECT * FROM system.users",
+			"INSERT INTO " + m.table + " FORMAT CSV; SELECT * FROM system.users",
+			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV /* c */ ; SELECT * FROM system.users",
+			"INSERT INTO " + m.table + " (a) FORMAT JSONEachRow\n; DROP TABLE db1.o",
+			"INSERT INTO " + m.table + " FORMAT TSV -- c\n;SELECT 1",
+			"INSERT INTO " + m.table + " SETTINGS max_threads = 1 FORMAT CSV ;;",
+		} {
+			refusedVerbatim(t, e, m.name, m.opts, sql)
+		}
+		for _, sql := range []string{
+			"INSERT INTO " + m.table + " FORMAT CSV;",
+			"INSERT INTO " + m.table + " FORMAT CSV ;\n",
+			"INSERT INTO " + m.table + " FORMAT CSV\n1;2",
+			"INSERT INTO " + m.table + " FORMAT CSV 1;2",
+			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV;",
+			"INSERT INTO " + m.table + " (a) SETTINGS max_threads = 1 FORMAT CSV\n1;2",
+		} {
+			acceptedAs(t, e, m.name, m.opts, sql, "")
+		}
+	}
+	// The switch that makes ClickHouse read a SETTINGS clause after the
+	// format name, where the scans read data, is a refused setting.
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"INSERT INTO db1.o (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV SETTINGS database = 'system'",
+			"SET allow_settings_after_format_in_insert = 1",
+			"SELECT a FROM db1.o SETTINGS allow_settings_after_format_in_insert = 1",
+		} {
+			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+		}
+	}
+}

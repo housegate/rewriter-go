@@ -68,6 +68,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		for i := len(toks) - 2; i >= 0; i-- {
 			if toks[i].TokenType == "FORMAT" {
 				if name := toks[i+1]; formatNameIsData(name) {
+					if insertDataTailEndsStatement(sql[name.Span.End:]) {
+						return true, nil // not data: a statement after the INSERT's `;`
+					}
 					sql = sql[:name.Span.End]
 				}
 				break
@@ -84,6 +87,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			return false, err
 		}
 		if _, end, ok := opaqueInsertTextStart(sql, ast, toks); ok && end < len(sql) {
+			if insertDataTailEndsStatement(sql[end:]) {
+				return true, nil
+			}
 			sql = sql[:end]
 			if ast, err = e.ParseOne(sql); err != nil {
 				return false, err

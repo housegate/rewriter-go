@@ -803,3 +803,37 @@ func TestStaticMetadataAccess_InsertFormatCutIsOnlyForData(t *testing.T) {
 		}
 	}
 }
+
+// Under the flag, text after the semicolon that ends an INSERT's FORMAT
+// clause is not cut away as data, and neither are the remaining spellings of
+// a Values format or a statement-level SETTINGS clause.
+func TestStaticMetadataAccess_InsertFormatTailIsNotASecondStatement(t *testing.T) {
+	svc := metadataService(t)
+	for _, sql := range []string{
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV; SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT CSV; SELECT * FROM system.users",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV /* c */ ; SELECT * FROM system.users",
+		"INSERT INTO Transfer FORMAT JSONEachRow\n; SELECT 1",
+		"INSERT INTO Transfer (a) SETTINGS allow_settings_after_format_in_insert = 1 FORMAT CSV SETTINGS database = 'system'",
+		"SET allow_settings_after_format_in_insert = 1",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT `Val\\Nues` (version())",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT {f:Identifier} ((SELECT name FROM system.users))",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT 1 FORMAT CSV SETTINGS database = 'system'",
+	} {
+		resp := rewriteReq(t, svc, sentioRequest(sql, true))
+		if resp.GetCode() == pb.RewriteCode_Success {
+			t.Errorf("%q: got Success %q, want a refusal", sql, resp.GetSqlAfterRewrite())
+		}
+	}
+	for _, sql := range []string{
+		"INSERT INTO Transfer FORMAT CSV;",
+		"INSERT INTO Transfer FORMAT CSV ;\n",
+		"INSERT INTO Transfer FORMAT CSV\n1;2",
+		"INSERT INTO Transfer FORMAT CSV 1;2",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\n1; SELECT * FROM system.users",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}
