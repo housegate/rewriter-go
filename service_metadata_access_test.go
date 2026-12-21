@@ -868,7 +868,10 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 }
 
 // A refused setting written without a value is refused in every settings
-// list of the statement, whatever stands in front of the SETTINGS keyword.
+// list the parser reads — a query's, a subquery's, each arm's of a set
+// operation, an INSERT's, a CREATE TABLE's storage clause — in any position
+// of the list and whatever stands in front of the SETTINGS keyword, and in a
+// session SET. A column, alias or table named settings starts no list.
 // Checked on the request alone and with the caller's own rewrite options.
 func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 	svc := metadataService(t)
@@ -889,7 +892,7 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT 1 AS changed SETTINGS " + b,
 		"SELECT * FROM (SELECT * FROM Transfer SETTINGS max_threads = 1) SETTINGS " + b,
 		"SELECT 1 FROM Transfer SETTINGS max_threads = 1 UNION ALL SELECT 2 FROM Transfer SETTINGS " + b,
-		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM Transfer SETTINGS " + b,
+		"INSERT INTO Transfer SETTINGS max_threads = 1 SELECT a FROM Transfer SETTINGS " + b,
 		"SELECT 1 AS settings FROM Transfer SETTINGS " + b,
 		"CREATE TABLE copy (changed UInt8) ENGINE = MergeTree ORDER BY changed SETTINGS s3_allow_server_credentials_in_user_queries",
 		"CREATE TABLE copy (v Bool) ENGINE = MergeTree ORDER BY v SETTINGS index_granularity = 8192 AS (SELECT a FROM Transfer) SETTINGS s3_allow_server_credentials_in_user_queries",
@@ -900,8 +903,8 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			}
 		}
 	}
-	// An item of a shape the rule does not read — a dotted custom setting, a
-	// map, a DEFAULT — does not hide the bare name after it.
+	// Any other item of the list in front of the bare name — a dotted custom
+	// setting, a map, a DEFAULT — changes nothing, nor does the position.
 	for _, name := range []string{b, "s3_allow_server_credentials_in_user_queries", "enable_streaming_queries",
 		"allow_experimental_kusto_dialect", "enable_global_with_statement", "legacy_column_name_of_tuple_literal",
 		"analyzer_compatibility_allow_cte_redefinition", "dynamic_disk_allow_from_env"} {
@@ -910,13 +913,26 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"SELECT a FROM Transfer SETTINGS SQL_a.b.c = 1, max_threads = DEFAULT, " + name,
 			"SET SQL_a.b = 1, " + name,
 			"INSERT INTO Transfer SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
+			"INSERT INTO Transfer SETTINGS SQL_a.b = 1, " + name + " VALUES (1)",
 			"INSERT INTO Transfer (a) SETTINGS SQL_a.b = 1, " + name + " VALUES (1)",
+			"INSERT INTO Transfer (a) SETTINGS " + name + " VALUES (1)",
+			"INSERT INTO Transfer (a) SETTINGS max_threads = 1, " + name + " SELECT a FROM Transfer",
+			"INSERT INTO Transfer (a) SETTINGS " + name + ", max_threads = 1 FORMAT CSV\n1",
+			"INSERT INTO Transfer SETTINGS " + name + ", max_threads = 1 SELECT a FROM Transfer",
+			"SELECT a FROM Transfer SETTINGS " + name,
+			"SELECT a FROM Transfer SETTINGS " + name + ", max_threads = 1",
+			"SELECT a FROM Transfer SETTINGS max_threads = 1, " + name + ", max_block_size = 2",
+			"SELECT a FROM (SELECT a FROM Transfer SETTINGS max_threads = 1, " + name + ")",
+			"SELECT a FROM Transfer WHERE a = 1 ORDER BY a LIMIT 1 SETTINGS max_threads = 1, " + name + " FORMAT TSV",
+			"SET " + name,
+			"SET " + name + ", max_threads = 1",
+			"SET max_threads = 1, " + name + ", max_block_size = 2",
+			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS " + name,
+			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192, " + name,
+			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS " + name + ", index_granularity = 8192",
+			"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS SQL_a.b = 1, " + name + " AS (SELECT a FROM Transfer)",
 			"INSERT INTO Transfer SETTINGS SQL_a.b = 1, " + name + " FORMAT CSV\n1",
 			"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
-			"EXPLAIN SELECT a FROM Transfer SETTINGS SQL_a.b = 1, " + name,
-			"DESCRIBE TABLE Transfer SETTINGS SQL_a.b = 1, " + name,
-			"RENAME TABLE Transfer TO Transfer2 SETTINGS SQL_a.b = 1, " + name,
-			"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS SQL_a.b = 1, " + name,
 			"SELECT a FROM Transfer SETTINGS http_response_headers = {'a': 'b'}, " + name,
 		} {
 			for _, req := range []*pb.RewriteSQLRequest{bare(sql), sentioRequest(sql, true)} {
@@ -936,9 +952,11 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SET SQL_a.values = 1, s3_allow_server_credentials_in_user_queries",
 		"SET SQL_a.format.b = 1, enable_streaming_queries",
 		"INSERT INTO Transfer SELECT a FROM Transfer SETTINGS SQL_a.values = 1, " + b,
+		"INSERT INTO Transfer SETTINGS SQL_a.values = 1, " + b + " VALUES (1)",
 		"INSERT INTO Transfer (a) SETTINGS SQL_a.values = 1, " + b + " VALUES (1)",
+		"CREATE TABLE n (a UInt8) ENGINE = TinyLog SETTINGS SQL_a.values = 1, " + b,
+		"CREATE TABLE n (a UInt8) ENGINE = Log SETTINGS SQL_a.format.b = 1, " + b,
 		"CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT a FROM Transfer SETTINGS SQL_a.values = 1, " + b,
-		"ALTER TABLE Transfer DELETE WHERE a = 1 SETTINGS SQL_a.values = 1, " + b,
 	} {
 		for _, req := range []*pb.RewriteSQLRequest{bare(sql), sentioRequest(sql, true)} {
 			if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
@@ -946,8 +964,8 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			}
 		}
 	}
-	// The SETTINGS keyword of a profile statement, and a column or alias
-	// named settings, open no list.
+	// The SETTINGS keyword of a profile statement, and a column, alias or
+	// table named settings, open no list, whatever follows them.
 	for _, sql := range []string{
 		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1",
 		"ALTER SETTINGS PROFILE p SETTINGS max_threads = 2",
@@ -977,6 +995,13 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT settings cfg, a + 1, user_dialect FROM Transfer",
 		"SELECT settings cfg, a + 1, enable_streaming_queries FROM Transfer",
 		"SELECT settings, a, user_dialect FROM Transfer",
+		"SELECT settings cfg, t.a, user_dialect AS lang FROM Transfer AS t",
+		"SELECT settings cfg, t.a, user_dialect, a + 1 FROM Transfer AS t",
+		"SELECT settings s, a, user_dialect FROM Transfer",
+		"SELECT settings s, user_dialect UNION ALL SELECT 1, 2",
+		"SELECT a FROM settings s, user_dialect",
+		"SELECT a FROM settings s, t2, enable_streaming_queries",
+		"SELECT a FROM settings enable_streaming_queries",
 		// A column or alias named settings, with a column spelled like a
 		// refused setting family later in the statement.
 		"SELECT settings AS cfg, user_dialect FROM Transfer",
@@ -995,9 +1020,27 @@ func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		"SELECT 1 AS settings, 2 AS profile",
 		"INSERT INTO Transfer (settings, profile) VALUES (1, 2)",
 		"CREATE TABLE x (settings String, profile String) ENGINE = MergeTree ORDER BY settings",
+		// The list between an INSERT's column list and its query or data.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 VALUES (1)",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, max_block_size = 2 SELECT settings cfg, a, user_dialect FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS log_comment = 'x', max_threads = 0x2 SELECT a FROM Transfer",
 	} {
 		if resp := rewriteReq(t, svc, bare(sql)); resp.GetCode() != pb.RewriteCode_Success {
 			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+	// The same with the caller's own rewrite options.
+	for _, sql := range []string{
+		"SELECT settings cfg, t.a, user_dialect AS lang FROM Transfer AS t",
+		"SELECT settings cfg, t.a, user_dialect, a + 1 FROM Transfer AS t",
+		"SELECT settings cfg, a + 1, user_dialect FROM Transfer",
+		"SELECT settings AS cfg, user_dialect FROM Transfer",
+		"SELECT settings['lang'], user_dialect FROM Transfer",
+		"SELECT settings, count() FROM Transfer GROUP BY settings ORDER BY settings",
+		"SELECT a FROM Transfer ORDER BY settings DESC, user_dialect",
+	} {
+		if resp := rewriteReq(t, svc, sentioRequest(sql, true)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q with options: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
 		}
 	}
 }

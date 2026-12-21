@@ -515,8 +515,10 @@ func TestInsertFormatTailGrammarIsRefused(t *testing.T) {
 }
 
 // In dynamic mode a refused setting without a value is named by the setting
-// refusal in whichever list of the statement it stands, and the SHOW SETTINGS
-// forms, which open no list, are unaffected.
+// refusal in whichever list of the parsed statement it stands and in any
+// position of it; in a statement the parser keeps as text it is refused with
+// the statement. A column, alias or table named settings starts no list, and
+// the SHOW SETTINGS forms are unaffected.
 func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 	e := newEngine(t)
 	const s3 = "s3_allow_server_credentials_in_user_queries"
@@ -541,12 +543,36 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"CREATE TABLE db1.n (a UInt8) ENGINE = Log SETTINGS SQL_a.format.b = 1, " + s3,
 			"CREATE TABLE db1.n (a UInt8) ENGINE = StripeLog SETTINGS SQL_a.union.b = 1, " + s3,
 			"SELECT a FROM db1.o SETTINGS SQL_a.with = 1, " + s3,
+			// Any position of the list, and each kind of list.
+			"SELECT a FROM db1.o SETTINGS " + s3,
+			"SELECT a FROM db1.o SETTINGS " + s3 + ", max_threads = 1",
+			"SELECT a FROM db1.o SETTINGS max_threads = 1, " + s3 + ", max_block_size = 2",
+			"SELECT a FROM db1.o WHERE a = 1 ORDER BY a SETTINGS max_threads = 1, " + s3,
+			"SELECT a FROM (SELECT a FROM db1.o SETTINGS max_threads = 1, " + s3 + ")",
+			"INSERT INTO db1.o SELECT a FROM db1.o SETTINGS max_threads = 1, " + s3,
+			"INSERT INTO db1.o SETTINGS " + s3 + " VALUES (1)",
+			"INSERT INTO db1.o SETTINGS max_threads = 1, " + s3 + " SELECT a FROM db1.o",
+			"CREATE TABLE db1.n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS " + s3 + ", index_granularity = 8192",
+			"CREATE TABLE db1.n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192, " + s3 + ", index_granularity_bytes = 0",
 		} {
 			resp, err := doRewrite(e, sql, tablerefOpts(si))
 			if err != nil || resp.GetCode() == pb.RewriteCode_Success {
 				t.Errorf("%s: %q: got %v %s, want a refusal", mode, sql, err, resp.GetCode())
 			} else if want := "table setting " + s3 + " is not accepted"; resp.GetMessage() != want {
 				t.Errorf("%s: %q: message %q, want %q", mode, sql, resp.GetMessage(), want)
+			}
+		}
+		// Kept as text by the parser: refused with the statement.
+		for _, sql := range []string{
+			"INSERT INTO db1.o (a) SETTINGS " + s3 + " VALUES (1)",
+			"INSERT INTO db1.o (a) SETTINGS SQL_a.values = 1, " + s3 + " VALUES (1)",
+			"SET " + s3,
+			"SET max_threads = 1, " + s3,
+			"EXPLAIN SELECT a FROM db1.o SETTINGS max_threads = 1, " + s3,
+			"ALTER TABLE db1.o DELETE WHERE a = 1 SETTINGS max_threads = 1, " + s3,
+		} {
+			if resp, err := doRewrite(e, sql, tablerefOpts(si)); err != nil || resp.GetCode() == pb.RewriteCode_Success {
+				t.Errorf("%s: %q: got %v %s, want a refusal", mode, sql, err, resp.GetCode())
 			}
 		}
 		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a AS settings, database FROM db1.o", "")
@@ -564,6 +590,13 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"SELECT settings cfg, a + 1, user_dialect FROM db1.o",
 			"SELECT settings cfg, a + 1, enable_streaming_queries FROM db1.o",
 			"SELECT settings, a, user_dialect FROM db1.o",
+			"SELECT settings cfg, t.a, user_dialect AS lang FROM db1.o AS t",
+			"SELECT settings cfg, t.a, user_dialect, a + 1 FROM db1.o AS t",
+			"SELECT settings s, a, user_dialect FROM db1.o",
+			"SELECT settings s, user_dialect FROM db1.o UNION ALL SELECT 1, 2",
+			"SELECT a FROM db1.settings s, db1.user_dialect",
+			"SELECT a FROM db1.settings AS s, db1.t2, db1.enable_streaming_queries",
+			"SELECT a FROM db1.settings enable_streaming_queries",
 			"SELECT settings AS cfg, user_dialect FROM db1.o",
 			"SELECT settings['lang'], user_dialect FROM db1.o",
 			"SELECT settings AS cfg, enable_streaming_queries FROM db1.o",
@@ -592,6 +625,8 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 			"CREATE TABLE db1.n (settings UInt8, a UInt8, user_dialect UInt8) ENGINE = Memory",
 			"SELECT CAST((1,2,3) AS Tuple(settings UInt8, a UInt8, user_dialect UInt8))",
 			"SELECT settings cfg, a + 1, user_dialect FROM db1.o",
+			"SELECT settings cfg, t.a, user_dialect AS lang FROM db1.o AS t",
+			"SELECT settings cfg, t.a, user_dialect, a + 1 FROM db1.o AS t",
 		} {
 			acceptedAs(t, e, "static or no rewrite", opts, sql, "")
 		}

@@ -108,6 +108,25 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if metadataSettingAssigned(e, sql) {
 		return true, nil
 	}
+	if _, hit, err := ValuelessRefusedSetting(ast); err != nil || hit {
+		return hit, err
+	}
+	// `INSERT INTO t (cols) SETTINGS …` is text to the parser from the
+	// SETTINGS keyword on, which starts that text: its list is refused unless
+	// it reads as `name = value` pairs up to the query or data clause.
+	if text, ok, err := OpaqueInsertQueryText(ast); err != nil {
+		return false, err
+	} else if ok {
+		toks, err := tokenizeRaw(e, text)
+		if err != nil {
+			return false, err
+		}
+		if len(toks) > 0 && opaqueKeyword(toks[0]) && strings.EqualFold(toks[0].Text, "SETTINGS") {
+			if _, _, pairs := parseSettingAssignments(toks, 1); !pairs {
+				return true, nil
+			}
+		}
+	}
 	if kind == NodeCommand {
 		if refused, err := metadataCommand(e, sql); err != nil || refused {
 			return refused, err
@@ -461,9 +480,11 @@ func metadataNameInText(e Engine, sql string) (bool, error) {
 // (SQLBearingSetting — additional_result_filter and additional_table_filters
 // carry a query, `database` moves every unqualified name, `select` / `filter`
 // wrap the query in SQL text), and an analyzer switch that does not keep the
-// new analyzer on. It reads a SETTINGS clause anywhere in the statement
+// new analyzer on. It reads every `name =` after a SETTINGS keyword
 // (SettingsBackstop), a setting name that needs decoding
-// (SettingsEscapeBackstop) and a session SET statement.
+// (SettingsEscapeBackstop) and a session SET statement, where a refused name
+// without a value is read too (valuelessRefusedInSet). A value-less name in
+// a SETTINGS clause is read from the parse instead (ValuelessRefusedSetting).
 func metadataSettingAssigned(e Engine, sql string) bool {
 	if _, hit := SettingsBackstop(e, sql); hit || SettingsEscapeBackstop(e, sql) {
 		return true
@@ -477,8 +498,7 @@ func metadataSettingAssigned(e Engine, sql string) bool {
 	if _, hit := refusedSettingAssigned(toks[1:]); hit {
 		return true
 	}
-	_, hit := valuelessRefusedSetting(toks[1:])
-	return hit
+	return valuelessRefusedInSet(toks)
 }
 
 // opaqueTextCallsReader reports, in text no structured walk reads, a call —
