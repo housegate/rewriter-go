@@ -184,11 +184,28 @@ func opaqueInsertTextStart(sql string, ast AST, toks []rawToken) (start, end int
 	// list: a FORMAT token further on belongs to a query (`… SELECT 1 AS
 	// format FROM t`, `… SELECT format('{}', x)`), whose text is SQL to its
 	// end.
-	// Each setting must also be one value, so that nothing between the
+	// The list is read with the item grammar the server was measured to
+	// accept (settingsItem: an item may have no value, a name may be dotted),
+	// and each value must also be one value, so that nothing between the
 	// SETTINGS keyword and FORMAT can be a query of its own.
-	assignments, next, ok := parseSettingAssignments(toks, settings+1)
-	for _, a := range assignments {
-		ok = ok && a.OneValue
+	ok, next := true, settings+1
+	for i := next; ok; {
+		end, bare, isItem := settingsItem(toks, i)
+		if ok = isItem; !ok {
+			break
+		}
+		if !bare {
+			eq := i
+			for eq < end && toks[eq].TokenType != "EQ" {
+				eq++
+			}
+			ok = eq < end && oneSettingValueTokens(toks[eq+1:end])
+		}
+		next = end
+		if end >= len(toks) || toks[end].TokenType != "COMMA" {
+			break
+		}
+		i = end + 1
 	}
 	if ok && next+1 < len(toks) && toks[next].TokenType == "FORMAT" && formatNameIsData(toks[next+1]) {
 		return start, toks[next+1].Span.End, true
@@ -214,7 +231,9 @@ func opaqueInsertQuery(e Engine, sql string, toks []rawToken, start int) (first,
 	if first < 0 {
 		return 0, 0, nil, false
 	}
-	_, next, ok = parseSettingAssignments(toks, first+1)
+	// The list ends where the item grammar the server was measured to accept
+	// ends (settingsItemsEnd): an item may have no value.
+	next, ok = settingsItemsEnd(toks, first+1)
 	if !ok || next >= len(toks) || !settingsListEnd(toks[next]) || toks[next].TokenType == "FORMAT" {
 		return 0, 0, nil, false
 	}
@@ -238,24 +257,25 @@ func opaqueInsertQuery(e Engine, sql string, toks []rawToken, start int) (first,
 // name after it as one data token, also where the word is a column of the
 // insert's query (`… (cols) SETTINGS x = 1 SELECT format cfg FROM t`). ok is
 // true only when the parser reads that query without a FORMAT clause
-// (opaqueInsertQuery), so the word is a name and the text is SQL to its end.
-// Otherwise the caller keeps the tokens it has, which end at the format name.
-func opaqueInsertQueryTokens(e Engine, sql string, toks []rawToken, start int) ([]rawToken, bool) {
-	first, _, _, ok := opaqueInsertQuery(e, sql, toks, start)
+// (opaqueInsertQuery), so the word is a name and the text is SQL to its end;
+// query is then the byte offset where that query starts. Otherwise the caller
+// keeps the tokens it has, which end at the format name.
+func opaqueInsertQueryTokens(e Engine, sql string, toks []rawToken, start int) (all []rawToken, query int, ok bool) {
+	first, next, _, ok := opaqueInsertQuery(e, sql, toks, start)
 	if !ok {
-		return nil, false
+		return nil, 0, false
 	}
 	text, err := tokenizeRaw(e, sql[start:])
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
-	out := append([]rawToken(nil), toks[:first]...)
+	all = append([]rawToken(nil), toks[:first]...)
 	for _, tok := range text {
 		tok.Span.Start += start
 		tok.Span.End += start
-		out = append(out, tok)
+		all = append(all, tok)
 	}
-	return out, true
+	return all, toks[next].Span.Start, true
 }
 
 // astHasFormatClause reports a non-empty "format" field anywhere in ast: the

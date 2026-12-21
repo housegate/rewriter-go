@@ -103,9 +103,8 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			// full and without a FORMAT clause, it is judged as the statement
 			// it is, and the fail-closed parameter scan reads the text in
 			// front of it.
-			if all, isQuery := opaqueInsertQueryTokens(e, sql, toks, start); isQuery && len(all) != len(toks) {
-				_, next, query, _ := opaqueInsertQuery(e, sql, toks, start)
-				at := toks[next].Span.Start
+			if all, at, isQuery := opaqueInsertQueryTokens(e, sql, toks, start); isQuery && len(all) != len(toks) {
+				_, _, query, _ := opaqueInsertQuery(e, sql, toks, start)
 				if refused, err := ReadsMetadata(e, query, sql[at:]); err != nil || refused {
 					return refused, err
 				}

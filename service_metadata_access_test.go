@@ -1114,6 +1114,17 @@ func TestStaticMetadataAccess_AssignedSettingFromTheParse(t *testing.T) {
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM settings s, user_dialect",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg FROM Transfer",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg, user_dialect FROM Transfer",
+		// A header item without a value does not hide where the query starts.
+		"INSERT INTO Transfer (a) SETTINGS final SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS final, max_threads = 1 SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, final SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, final, max_block_size = 2 SELECT settings cfg, user_dialect FROM Transfer",
+		// The parser reads the query without a FORMAT clause, quoted name or
+		// not; an unquoted FORMAT that ends the list is the data clause.
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT `format` cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\n1,2",
+		"INSERT INTO Transfer (a) SETTINGS final FORMAT CSV\n1,2",
+		"INSERT INTO Transfer (a) SETTINGS SQL_a.b = 1, async_insert FORMAT CSV\nit's, system.tables",
 		"CREATE VIEW v (settings UInt8, user_dialect UInt8, PROJECTION p (SELECT settings cfg, user_dialect)) AS SELECT settings, user_dialect FROM Transfer",
 	} {
 		for _, req := range append(both(sql), &pb.RewriteSQLRequest{Sql: sql}) {
@@ -1135,6 +1146,14 @@ func TestStaticMetadataAccess_AssignedSettingFromTheParse(t *testing.T) {
 		"INSERT INTO Transfer (a) SETTINGS database = 'x' VALUES (1)",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1, user_dialect = 1 SELECT a FROM Transfer",
 		"INSERT INTO Transfer (a) SETTINGS user_dialect SELECT a FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS s3_allow_server_credentials_in_user_queries SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS final, s3_allow_server_credentials_in_user_queries SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS final, user_dialect = 1 SELECT format cfg FROM Transfer",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV PARALLEL WITH SELECT 1",
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 FORMAT CSV\nPARALLEL WITH SELECT 1",
+		"INSERT INTO Transfer (a) SETTINGS final FORMAT CSV\nPARALLEL WITH SELECT 1",
+		"INSERT INTO Transfer (a) SETTINGS s3_allow_server_credentials_in_user_queries FORMAT CSV\n1,2",
+		"INSERT INTO Transfer (a) SETTINGS final, http_response_headers = {'X-A': (SELECT version())} FORMAT CSV\n1",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM Transfer SETTINGS database = 'x'",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM (SELECT a FROM Transfer SETTINGS enable_streaming_queries)",
 		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT format cfg FROM system.tables",

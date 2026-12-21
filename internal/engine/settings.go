@@ -494,49 +494,78 @@ func settingsKeywordOpensAList(toks []rawToken, i int) bool {
 // ASC and DESC, which follow a column named settings in an ORDER BY and are
 // no settings (measured), start no list.
 func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
-	for i := 0; i < len(toks) && rawTableNameTok(toks[i]); {
-		first := i
-		for i++; i+1 < len(toks) && toks[i].TokenType == "DOT" && rawTableNameTok(toks[i+1]); {
-			i += 2
+	for i := 0; ; {
+		end, bare, ok := settingsItem(toks, i)
+		if !ok {
+			return "", false
 		}
-		if i < len(toks) && toks[i].TokenType == "EQ" {
-			i++
-			if i < len(toks) && (toks[i].TokenType == "DASH" || toks[i].TokenType == "PLUS") {
-				i++
-			}
-			switch {
-			case i >= len(toks):
-				return "", false
-			case toks[i].TokenType == "L_BRACE":
-				end, ok := balancedTokenGroupEnd(toks, i, "L_BRACE", "R_BRACE")
-				if !ok {
-					return "", false
-				}
-				i = end
-			case strings.HasSuffix(toks[i].TokenType, "NUMBER"), strings.HasSuffix(toks[i].TokenType, "STRING"), rawTableNameTok(toks[i]):
-				i++
-			default:
-				return "", false
-			}
-			if !settingsItemEnds(toks, i) {
-				return "", false
-			}
-		} else {
-			tok := toks[first]
+		if bare {
+			tok := toks[i]
 			word := strings.ToUpper(tok.Text)
-			if !settingsItemEnds(toks, i) || first == 0 && (word == "ASC" || word == "DESC") {
+			if i == 0 && (word == "ASC" || word == "DESC") {
 				return "", false
 			}
-			if i == first+1 && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
+			if end == i+1 && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
 				return tok.Text, true
 			}
 		}
-		if i >= len(toks) || toks[i].TokenType != "COMMA" {
+		if end >= len(toks) || toks[end].TokenType != "COMMA" {
 			return "", false
 		}
-		i++
+		i = end + 1
 	}
-	return "", false
+}
+
+// settingsItem reads the one settings item that starts at toks[i], by the
+// item grammar of valuelessRefusedSetting, and returns the index of the token
+// after it. bare reports an item without a value. ok is false when toks[i]
+// starts no item or what follows the item cannot follow one
+// (settingsItemEnds).
+func settingsItem(toks []rawToken, i int) (end int, bare, ok bool) {
+	if i >= len(toks) || !rawTableNameTok(toks[i]) {
+		return i, false, false
+	}
+	for i++; i+1 < len(toks) && toks[i].TokenType == "DOT" && rawTableNameTok(toks[i+1]); {
+		i += 2
+	}
+	bare = i >= len(toks) || toks[i].TokenType != "EQ"
+	if !bare {
+		i++
+		if i < len(toks) && (toks[i].TokenType == "DASH" || toks[i].TokenType == "PLUS") {
+			i++
+		}
+		switch {
+		case i >= len(toks):
+			return i, false, false
+		case toks[i].TokenType == "L_BRACE":
+			group, closed := balancedTokenGroupEnd(toks, i, "L_BRACE", "R_BRACE")
+			if !closed {
+				return i, false, false
+			}
+			i = group
+		case strings.HasSuffix(toks[i].TokenType, "NUMBER"), strings.HasSuffix(toks[i].TokenType, "STRING"), rawTableNameTok(toks[i]):
+			i++
+		default:
+			return i, false, false
+		}
+	}
+	return i, bare, settingsItemEnds(toks, i)
+}
+
+// settingsItemsEnd returns the index of the token that follows the settings
+// list starting at toks[i]: the list is read item by item with settingsItem,
+// across the commas between items. ok is false when the text is no list.
+func settingsItemsEnd(toks []rawToken, i int) (end int, ok bool) {
+	for {
+		end, _, ok := settingsItem(toks, i)
+		if !ok {
+			return 0, false
+		}
+		if end >= len(toks) || toks[end].TokenType != "COMMA" {
+			return end, true
+		}
+		i = end + 1
+	}
 }
 
 // settingsItemEnds reports whether toks[i] can directly follow an item of a

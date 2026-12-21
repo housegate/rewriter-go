@@ -566,6 +566,8 @@ func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
 		for _, sql := range []string{
 			"INSERT INTO db1.o (a) SETTINGS " + s3 + " VALUES (1)",
 			"INSERT INTO db1.o (a) SETTINGS SQL_a.values = 1, " + s3 + " VALUES (1)",
+			"INSERT INTO db1.o (a) SETTINGS " + s3 + " SELECT format cfg",
+			"INSERT INTO db1.o (a) SETTINGS final, " + s3 + " SELECT format cfg",
 			"SET " + s3,
 			"SET max_threads = 1, " + s3,
 			"SET " + s3 + " PARALLEL WITH SET max_threads = 1",
