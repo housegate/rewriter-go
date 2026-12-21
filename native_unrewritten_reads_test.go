@@ -119,6 +119,46 @@ func TestStatementLevelWithOnInsertAndCreateTableIsRefused(t *testing.T) {
 	acceptedAs(t, e, "static", static, "INSERT INTO db1.o WITH y AS (SELECT a FROM db1.s) SELECT * FROM y", "")
 }
 
+// MODIFY / RESET SETTING beside an UPDATE, or continued over a comma, is the
+// same table-setting action: a refused setting (disk, storage_policy) is
+// refused there too.
+func TestTableRef_RefusedTableSettingsInEveryAlterShape(t *testing.T) {
+	e := newEngine(t)
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING storage_policy = 'p'",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING disk = 'd'",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING ttl_only_drop_parts = 1, storage_policy = 'p'",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, modify\n/* c */\tsetting `storage_policy` = 'p'",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTINGS disk = disk(type = local, path = '/x/')",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, RESET SETTING storage_policy",
+			"ALTER TABLE db1.o UPDATE x = 1 WHERE 1, RESET/**/SETTING\ndisk",
+			"ALTER TABLE db1.o MODIFY SETTING disk = 'd', UPDATE a = 1 WHERE 1",
+			"ALTER TABLE db1.o MODIFY SETTING storage_policy = 'p', UPDATE a = 1 WHERE 1",
+			"ALTER TABLE db1.o RESET SETTING ttl_only_drop_parts, storage_policy",
+			"ALTER TABLE db1.o RESET SETTING ttl_only_drop_parts, merge_with_ttl_timeout, disk",
+			"ALTER TABLE db1.o MODIFY SETTING index_granularity = 8192, storage_policy = 'p'",
+			"ALTER TABLE db1.o MODIFY  SETTING /* c */ disk = 'd'",
+			"ALTER TABLE db1.o DELETE WHERE a = 1, MODIFY SETTING disk = 'd'",
+		} {
+			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+		}
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o RESET SETTING ttl_only_drop_parts, merge_with_ttl_timeout",
+			"ALTER TABLE phys.\"db1.o\" RESET SETTING ttl_only_drop_parts, merge_with_ttl_timeout")
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o MODIFY SETTING ttl_only_drop_parts = 1", "")
+		acceptedAs(t, e, mode, tablerefOpts(si), "ALTER TABLE db1.o UPDATE setting = 1 WHERE reset = 2",
+			"ALTER TABLE phys.`db1.o` UPDATE setting = 1 WHERE reset = 2")
+	}
+	const named = "table setting storage_policy is not accepted"
+	resp, err := doRewrite(e, "ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING storage_policy = 'p'", tablerefOpts(false))
+	if err != nil || resp.GetMessage() != named {
+		t.Errorf("got %v %q, want %q", err, resp.GetMessage(), named)
+	}
+	acceptedAs(t, e, "dynamic", tablerefOpts(false), "ALTER TABLE db1.o UPDATE x = 1 WHERE 1, MODIFY SETTING ttl_only_drop_parts = 1",
+		"ALTER TABLE phys.`db1.o` UPDATE x = 1 WHERE 1, MODIFY SETTING ttl_only_drop_parts = 1")
+}
+
 // In static mode a write verb separated from its object keyword by a comment
 // or other whitespace is the same statement: its tables are rewritten, and
 // the statements static mode refuses stay refused.

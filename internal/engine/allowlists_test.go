@@ -208,3 +208,63 @@ func TestCollectSourceFunctionNamesAndCreateTableStorage(t *testing.T) {
 		}
 	})
 }
+
+// Every MODIFY / RESET SETTING action of an ALTER reports its keys, wherever
+// it stands: beside an UPDATE (the statement is then a command node), in the
+// Raw actions Polyglot splits a RESET list into, and with any whitespace or
+// comment between the two keywords. A list the scan cannot read is an error,
+// which the caller refuses.
+func TestCreateTableStorage_alterSettingActionsInEveryShape(t *testing.T) {
+	e := newTestEngine(t)
+	for _, c := range []struct {
+		sql     string
+		want    []string
+		wantErr bool
+	}{
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTING storage_policy = 'p'", want: []string{"storage_policy"}},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTING a = 1, disk = 'd'", want: []string{"a", "disk"}},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, modify\n/* c */\tsetting `disk` = 'd'", want: []string{"disk"}},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTINGS disk = disk(type = local, path = '/x/', a = 1)", want: []string{"disk"}},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, RESET SETTING storage_policy", want: []string{"storage_policy"}},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, RESET/**/SETTING\ndisk, a", want: []string{"disk", "a"}},
+		{sql: "ALTER TABLE db1.t RESET SETTING a, UPDATE x = 1 WHERE 1, MODIFY SETTING disk = 'd'", want: []string{"a", "disk"}},
+		{sql: "ALTER TABLE db1.t RESET SETTING a, storage_policy", want: []string{"a", "storage_policy"}},
+		{sql: "ALTER TABLE db1.t RESET SETTING a, b, disk", want: []string{"a", "b", "disk"}},
+		{sql: "ALTER TABLE db1.t RESET SETTING a, MODIFY SETTING disk = 'd'", want: []string{"a", "disk"}},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING index_granularity = 8192, storage_policy = 'p'", want: []string{"index_granularity", "storage_policy"}},
+		{sql: "ALTER TABLE db1.t MODIFY  SETTING /* c */ disk = 'd'", want: []string{"disk"}},
+		{sql: "ALTER TABLE db1.t ADD COLUMN c UInt8, MODIFY SETTING disk = 'd'", want: []string{"disk"}},
+		{sql: "ALTER TABLE db1.t DELETE WHERE a = 1, MODIFY SETTING disk = 'd'", want: []string{"disk"}},
+		// A MODIFY list runs to the end of the text: anything after it that is
+		// not `key = value` cannot be vetted.
+		{sql: "ALTER TABLE db1.t MODIFY SETTING disk = 'd', UPDATE a = 1 WHERE 1", wantErr: true},
+		{sql: "ALTER TABLE db1.t MODIFY SETTING a = 1, MODIFY COLUMN b UInt8", wantErr: true},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTING `a.disk` = 1, b.c = 2", wantErr: true},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1, MODIFY SETTING", wantErr: true},
+		// No setting action: a column or a query-level clause that only
+		// spells the words.
+		{sql: "ALTER TABLE db1.t UPDATE setting = 1, modify = 2 WHERE reset = 3"},
+		{sql: "ALTER TABLE db1.t UPDATE x = 'MODIFY SETTING disk = 1' WHERE 1"},
+		{sql: "ALTER TABLE db1.t UPDATE x = 1 WHERE 1 SETTINGS mutations_sync = 1"},
+		{sql: "ALTER TABLE db1.t DELETE WHERE a = 1"},
+	} {
+		ast, err := e.ParseOne(c.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		engines, settings, ok, err := CreateTableStorage(e, ast)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("%s: got settings=%v, want an error", c.sql, settings)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", c.sql, err)
+			continue
+		}
+		if len(engines) != 0 || ok != (len(c.want) > 0) || !reflect.DeepEqual(settings, c.want) {
+			t.Errorf("%s: got (engines=%v settings=%v ok=%v), want settings %v", c.sql, engines, settings, ok, c.want)
+		}
+	}
+}
