@@ -81,16 +81,6 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	// keyword on (opaqueInsertTextStart).
 	if kind, kerr := NodeKind(ast); kerr == nil && kind == NodeInsert {
 		if start, end, ok := opaqueInsertTextStart(sql, ast, toks); ok {
-			// A word spelled format in the insert's query is a name when the
-			// query parses on its own, in full and without a FORMAT clause;
-			// the text is then SQL to its end and is checked as such, token
-			// by token. A comment in it is refused like anywhere else in
-			// this text.
-			if end == len(sql) {
-				if all, _, isQuery := opaqueInsertQueryTokens(e, sql, toks, start); isQuery {
-					toks = all
-				}
-			}
 			if insertFormatTailIsGrammar(sql[end:]) {
 				return fmt.Errorf("%w: statement grammar after the FORMAT clause: %q",
 					ErrNotParsedInFull, excerpt(sql[end:]))

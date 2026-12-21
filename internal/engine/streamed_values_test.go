@@ -251,20 +251,9 @@ func TestOpaqueInsertTextComments(t *testing.T) {
 		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1) -- c", 22, false},
 		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT 1 -- c", 22, false},
 		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT /* c */ 1", 22, false},
-		// A column named format does not change that: the query is SQL to
-		// its end, and a comment in it is refused like any other.
-		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT format cfg FROM db1.o", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS final SELECT format cfg FROM db1.o", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1, final SELECT format cfg FROM db1.o", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS final, max_threads = 1 SELECT `format` cfg FROM db1.o", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT format cfg /* c */ FROM db1.o", 22, false},
-		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT format cfg FROM db1.o -- c", 22, false},
 		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 /* c */ FORMAT CSV", 22, false},
 		// The data after another format name is not SQL and is not read.
 		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV 1 -- x", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS final FORMAT CSV 1 -- x", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS max_threads = 1, final FORMAT CSV\n1,2", 22, true},
-		{"INSERT INTO db1.o (a) SETTINGS SQL_a.b = 1 FORMAT CSV\n1,2", 22, true},
 		{"INSERT INTO db1.o SETTINGS max_threads = 1 VALUES (1)", -1, true},
 		{"INSERT INTO db1.o (a) VALUES (1)", -1, true},
 		{"INSERT INTO db1.o (a) SELECT 1 SETTINGS max_threads = 1", -1, true},

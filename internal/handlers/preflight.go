@@ -385,14 +385,6 @@ func rejectSQLBearingSettings(e engine.Engine, ast engine.AST, sql string, resp 
 			return true, nil
 		}
 	}
-	// A refused setting written without a value, in a query's settings list
-	// or in the storage settings of a CREATE TABLE.
-	if name, hit, err := engine.ValuelessRefusedSetting(ast); err != nil {
-		return false, err
-	} else if hit {
-		resp.Code, resp.Message = pb.RewriteCode_UnsupportedStatement, engine.TableSettingRefusedMessage(name)
-		return true, nil
-	}
 	assignments, err := engine.QuerySettings(ast)
 	if err != nil {
 		return false, err
@@ -414,14 +406,6 @@ func rejectSQLBearingSettings(e engine.Engine, ast engine.AST, sql string, resp 
 			return false, oerr
 		}
 		texts = append(texts, opaque...)
-		// Polyglot splits an ALTER at every comma, so a settings list after
-		// an action is spread over several raw actions; joined, the list is
-		// whole again and its later items are read as items.
-		if raws, aerr := engine.OpaqueAlterTexts(ast); aerr != nil {
-			return false, aerr
-		} else if len(raws) > 1 {
-			texts = append(texts, strings.Join(raws, ", "))
-		}
 		if text, ok, ierr := engine.OpaqueInsertQueryText(ast); ierr != nil {
 			return false, ierr
 		} else if ok {

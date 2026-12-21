@@ -59,7 +59,6 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	// The inline data of an INSERT … FORMAT <name> is not SQL: the token
 	// scans below read the statement up to the format name only, as
 	// CheckParsedInFull does. FORMAT Values rows are expressions and stay.
-	paramText, tailJudged := sql, false
 	if insertHasFormatClause(ast) {
 		toks, err := tokenizeRaw(e, sql)
 		if err != nil {
@@ -87,7 +86,7 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if start, end, ok := opaqueInsertTextStart(sql, ast, toks); ok && end < len(sql) {
+		if _, end, ok := opaqueInsertTextStart(sql, ast, toks); ok && end < len(sql) {
 			if insertFormatTailIsGrammar(sql[end:]) {
 				return true, nil
 			}
@@ -95,28 +94,9 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 			if ast, err = e.ParseOne(sql); err != nil {
 				return false, err
 			}
-		} else if ok {
-			// `… (cols) SETTINGS … SELECT format cfg FROM t`: the tokenizer
-			// keeps what follows a word spelled format and the name after it
-			// as one data token, so the token scans below do not see the rest
-			// of the query. Where the parser reads that query on its own, in
-			// full and without a FORMAT clause, it is judged as the statement
-			// it is, and the fail-closed parameter scan reads the text in
-			// front of it.
-			if all, at, isQuery := opaqueInsertQueryTokens(e, sql, toks, start); isQuery && len(all) != len(toks) {
-				_, _, query, _ := opaqueInsertQuery(e, sql, toks, start)
-				if refused, err := ReadsMetadata(e, query, sql[at:]); err != nil || refused {
-					return refused, err
-				}
-				paramText = sql[:at]
-				tailJudged = true
-			}
 		}
 	}
-	if !tailJudged {
-		paramText = sql
-	}
-	if IdentifierParameterInText(e, paramText) {
+	if IdentifierParameterInText(e, sql) {
 		return true, nil
 	}
 	if found, err := HasIdentifierParameter(ast); err != nil || found {
@@ -125,8 +105,8 @@ func ReadsMetadata(e Engine, ast AST, sql string) (bool, error) {
 	if refused, err := metadataNameInText(e, sql); err != nil || refused {
 		return refused, err
 	}
-	if refused, err := metadataSettingRefused(e, ast, sql, kind); err != nil || refused {
-		return refused, err
+	if metadataSettingAssigned(e, sql) {
+		return true, nil
 	}
 	if kind == NodeCommand {
 		if refused, err := metadataCommand(e, sql); err != nil || refused {
@@ -475,85 +455,27 @@ func metadataNameInText(e Engine, sql string) (bool, error) {
 	return false, nil
 }
 
-// metadataSettingRefused reports a setting the flag refuses, as
+// metadataSettingAssigned reports a setting the flag refuses, as
 // rewriter-grpc does for the same flag: a SQL-bearing, dialect,
 // database-switching or name-resolution setting whatever its value
 // (SQLBearingSetting — additional_result_filter and additional_table_filters
 // carry a query, `database` moves every unqualified name, `select` / `filter`
 // wrap the query in SQL text), and an analyzer switch that does not keep the
-// new analyzer on; assigned, or written without a value where the server
-// reads that as true.
-//
-// Where the parser models the statement its settings lists are asked
-// (AssignedRefusedSetting, ValuelessRefusedSetting), so a column, alias or
-// table named settings, and a condition such as `settings = 1 AND
-// user_dialect = 2`, are no list. Text the parser keeps as text — a command
-// node, a raw statement, the raw actions of an ALTER, the query text after an
-// INSERT column list — is read as tokens (SettingsBackstop,
-// ValuelessRefusedSettingInText), a session SET included, which is a list
-// from its first word on. A setting name that needs decoding is refused
-// wherever it stands (SettingsEscapeBackstop).
-func metadataSettingRefused(e Engine, ast AST, sql, kind string) (bool, error) {
-	if SettingsEscapeBackstop(e, sql) {
-		return true, nil
-	}
-	if _, hit, err := AssignedRefusedSetting(ast); err != nil || hit {
-		return hit, err
-	}
-	if _, hit, err := ValuelessRefusedSetting(ast); err != nil || hit {
-		return hit, err
-	}
-	// Kept text is read from the statement's source: the raw actions Polyglot
-	// stores are split at commas and need not keep a literal's spelling.
-	text := kind == NodeCommand || kind == NodeRaw
-	if !text {
-		raws, err := OpaqueAlterTexts(ast)
-		if err != nil {
-			return false, err
-		}
-		text = len(raws) > 0
-	}
-	toks, err := tokenizeRaw(e, sql)
-	if err != nil {
-		return false, err
-	}
-	if start, _, ok := opaqueInsertTextStart(sql, ast, toks); ok && !text {
-		// `INSERT INTO t (cols) SETTINGS … <query>`: where the query parses
-		// on its own, only the list in front of it is text, and the query's
-		// own settings lists are asked like any parsed statement's.
-		first, next, query, ok := opaqueInsertQuery(e, sql, toks, start)
-		if !ok {
-			text = true
-		} else {
-			if _, hit := refusedSettingAssigned(toks[first+1 : next]); hit {
-				return true, nil
-			}
-			if _, hit := valuelessRefusedSetting(toks[first+1:next], true); hit {
-				return true, nil
-			}
-			if _, hit, err := AssignedRefusedSetting(query); err != nil || hit {
-				return hit, err
-			}
-			if _, hit, err := ValuelessRefusedSetting(query); err != nil || hit {
-				return hit, err
-			}
-		}
-	}
-	if text {
-		if _, hit := SettingsBackstop(e, sql); hit {
-			return true, nil
-		}
-		if _, hit, err := ValuelessRefusedSettingInText(e, sql); err != nil || hit {
-			return hit, err
-		}
+// new analyzer on. It reads a SETTINGS clause anywhere in the statement
+// (SettingsBackstop), a setting name that needs decoding
+// (SettingsEscapeBackstop) and a session SET statement.
+func metadataSettingAssigned(e Engine, sql string) bool {
+	if _, hit := SettingsBackstop(e, sql); hit || SettingsEscapeBackstop(e, sql) {
+		return true
 	}
 	// A session SET: every `name =` of the statement is judged, including a
 	// name the tokenizer reads as a keyword (`SET database = …`).
-	if len(toks) == 0 || !opaqueKeyword(toks[0]) || !strings.EqualFold(toks[0].Text, "SET") {
-		return false, nil
+	toks, err := tokenizeRaw(e, sql)
+	if err != nil || len(toks) == 0 || !opaqueKeyword(toks[0]) || !strings.EqualFold(toks[0].Text, "SET") {
+		return false
 	}
-	_, hit := refusedSettingAssigned(toks[1:])
-	return hit, nil
+	_, hit := refusedSettingAssigned(toks[1:], true)
+	return hit
 }
 
 // opaqueTextCallsReader reports, in text no structured walk reads, a call —

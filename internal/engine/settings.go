@@ -284,362 +284,51 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 	}
 	for i, tok := range toks {
 		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") {
-			return refusedSettingAssigned(toks[i+1:])
+			// `SHOW [CHANGED] SETTINGS …` and `CREATE | ALTER | DROP | …
+			// SETTINGS PROFILE …` name the keyword, not a settings list: a
+			// word after it is not a value-less setting.
+			list := true
+			if i > 0 && opaqueKeyword(toks[i-1]) {
+				switch strings.ToUpper(toks[i-1].Text) {
+				case "SHOW", "CHANGED", "CREATE", "REPLACE", "ALTER", "DROP", "EXISTS", "MOVE":
+					list = false
+				}
+			}
+			return refusedSettingAssigned(toks[i+1:], list)
 		}
 	}
 	return "", false
 }
 
-// ValuelessRefusedSetting reports a refused setting written without a value
-// in a settings list of a parsed statement: ClickHouse 26.8 reads a bare Bool
-// setting name in a SETTINGS clause as `= true` (25.8 accepts it nowhere).
-// It is decided from the parse, not from the tokens, because only the parser
-// tells a SETTINGS clause from a column, alias or table named settings. The
-// lists are the ones Polyglot attaches to a query, a subquery, an arm of a
-// set operation or an INSERT ("settings") and to the storage clause of a
-// CREATE TABLE or materialized view ("settings_property"); a value-less item
-// is a bare column node there. A refused name the server accepts bare
-// (valuelessSettingRejected excludes the others) is reported. The parse has
-// already decoded the escapes of a quoted name; a name that still holds a
-// backslash is refused as a safeguard, though no known spelling needs it.
-func ValuelessRefusedSetting(ast AST) (name string, hit bool, err error) {
-	items, err := parsedSettingsItems(ast)
-	if err != nil {
-		return "", false, err
-	}
-	for _, item := range items {
-		col, ok := item["column"].(map[string]any)
-		if !ok || col["table"] != nil {
-			continue
-		}
-		n := identName(col["name"])
-		if SQLBearingSetting(n) && !valuelessSettingRejected[strings.ToLower(n)] || strings.Contains(n, "\\") {
-			return n, true, nil
-		}
-	}
-	return "", false, nil
-}
-
-// AssignedRefusedSetting reports the first refused setting assigned (`name =
-// value`) in a settings list of a parsed statement, the lists of
-// ValuelessRefusedSetting: a SQL-bearing name whatever its value, or an
-// analyzer switch whose value is not a true literal (SettingRefused). It is
-// the assignment rule for a statement the parser models, where `settings = 1
-// AND user_dialect = 2` in a WHERE clause is a condition and no list. A
-// dotted name (`SQL_a.b`, `SQL_a.values`) is a custom setting and no refused
-// name. An item of any other shape is reported with an empty name (fail
-// closed).
-func AssignedRefusedSetting(ast AST) (name string, hit bool, err error) {
-	items, err := parsedSettingsItems(ast)
-	if err != nil {
-		return "", false, err
-	}
-	for _, item := range items {
-		if _, bare := item["column"]; bare && len(item) == 1 {
-			continue // a value-less item
-		}
-		eq, _ := item["eq"].(map[string]any)
-		left, _ := eq["left"].(map[string]any)
-		if eq == nil || len(item) != 1 || len(left) != 1 {
-			return "", true, nil
-		}
-		var n string
-		if col, ok := left["column"].(map[string]any); ok {
-			if col["table"] != nil {
-				continue
-			}
-			n = identName(col["name"])
-		} else if _, dotted := left["dot"]; dotted {
-			continue
-		} else if n = identName(left["identifier"]); n == "" {
-			return "", true, nil
-		}
-		if SettingRefused(SettingAssignment{Name: n, TrueLiteral: trueLiteralNode(eq["right"])}) {
-			return n, true, nil
-		}
-	}
-	return "", false, nil
-}
-
-// parsedSettingsItems returns, in no particular order, the items of every
-// settings list of a parsed statement: the "settings" list Polyglot attaches
-// to a query, a subquery, an arm of a set operation or an INSERT, and the
-// "settings_property" of a CREATE TABLE or materialized view.
-func parsedSettingsItems(ast AST) ([]map[string]any, error) {
-	var root any
-	if err := json.Unmarshal(ast, &root); err != nil {
-		return nil, fmt.Errorf("engine: decode settings lists: %w", err)
-	}
-	var items []map[string]any
-	add := func(list []any) {
-		for _, item := range list {
-			m, _ := item.(map[string]any)
-			items = append(items, m)
-		}
-	}
-	var walk func(node any)
-	walk = func(node any) {
-		switch n := node.(type) {
-		case map[string]any:
-			for k, v := range n {
-				if list, ok := v.([]any); ok && k == "settings" {
-					add(list)
-					continue
-				}
-				if prop, ok := v.(map[string]any); ok && k == "settings_property" {
-					list, _ := prop["expressions"].([]any)
-					add(list)
-				}
-				walk(v)
-			}
-		case []any:
-			for _, v := range n {
-				walk(v)
-			}
-		}
-	}
-	walk(root)
-	return items, nil
-}
-
-// ValuelessRefusedSettingInText is the value-less rule for text the parser
-// keeps as text — a command node (EXPLAIN, DESCRIBE, RENAME, …), a raw
-// statement, the raw actions of an ALTER, the query text after an INSERT
-// column list — where there is no parse to ask (ValuelessRefusedSetting). It
-// reads every settings list of the text on its own
-// (settingsKeywordOpensAList, valuelessRefusedSetting), the list of a session
-// SET included, also where the SET follows PARALLEL WITH. In such text a
-// column, alias or table named settings cannot be told from the clause
-// keyword, so a run of names after one that reads exactly like a settings
-// list and ends in a refused name is refused too. A tokenizer failure is an
-// error the caller refuses.
-func ValuelessRefusedSettingInText(e Engine, text string) (name string, hit bool, err error) {
-	if !strings.Contains(strings.ToUpper(text), "SET") {
-		return "", false, nil
-	}
-	toks, err := tokenizeRaw(e, text)
-	if err != nil {
-		return "", false, err
-	}
-	word := func(i int, w string) bool {
-		return i >= 0 && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, w)
-	}
-	// The first SETTINGS keyword of an INSERT, or of the text that starts at
-	// it (the text after an INSERT's column list), opens the header list.
-	header := len(toks) > 0 && (word(0, "INSERT") || word(0, "SETTINGS"))
-	for i := range toks {
-		// A list follows a SETTINGS keyword, and the SET that starts the
-		// text or a statement chained to it with PARALLEL WITH.
-		opens := word(i, "SETTINGS") && settingsKeywordOpensAList(toks, i) ||
-			word(i, "SET") && (i == 0 || word(i-1, "WITH") && word(i-2, "PARALLEL"))
-		if opens {
-			if name, hit := valuelessRefusedSetting(toks[i+1:], header && word(i, "SETTINGS")); hit {
-				return name, true, nil
-			}
-		}
-		// A target table named settings is no list and leaves the header
-		// list still to come.
-		if header && word(i, "SETTINGS") {
-			_, _, isList := settingsItem(toks, i+1, true)
-			header = !isList
-		}
-	}
-	return "", false, nil
-}
-
-// settingsKeywordOpensAList reports whether the SETTINGS keyword toks[i]
-// opens a settings list. It does not in `SHOW [CHANGED] SETTINGS …`, anchored
-// at the statement's head (showSettingsKeyword), and where it is directly
-// followed by PROFILE | PROFILES in a statement that starts with CREATE /
-// ALTER / DROP / SHOW / MOVE: there the keyword names an object kind. The
-// second test is not anchored to the statement's header; a `SETTINGS PROFILE`
-// further on in such a statement is exempt too, which the server's profile
-// grammar makes harmless today (measured: a bare name after `SETTINGS PROFILE
-// 'p',` is read as another profile's name, which does not exist, and after
-// an assignment it is a syntax error; no setting is applied either way). A
-// column or alias spelled like one of those verbs in front of a real
-// SETTINGS clause exempts nothing.
-func settingsKeywordOpensAList(toks []rawToken, i int) bool {
-	if showSettingsKeyword(toks, i) {
-		return false
-	}
-	word := func(j int, words ...string) bool {
-		if j >= len(toks) || !opaqueKeyword(toks[j]) {
-			return false
-		}
-		for _, w := range words {
-			if strings.EqualFold(toks[j].Text, w) {
-				return true
-			}
-		}
-		return false
-	}
-	return !(word(0, "CREATE", "ALTER", "DROP", "SHOW", "MOVE") && word(i+1, "PROFILE", "PROFILES"))
-}
-
-// valuelessRefusedSetting reports a refused setting written without a value
-// in the settings list that toks start: ClickHouse 26.8 reads a bare Bool
-// setting name in SET / SETTINGS as `= true`, in every position that takes a
-// list (measured: a query, a subquery, each arm of a set operation, an INSERT
-// header, a CREATE TABLE, SET; 25.8 accepts it nowhere).
-//
-// The walk reads the list item by item, with an item grammar that is a
-// superset of what the server was measured to accept, and stops at the first
-// thing that is not such an item. Stopping is safe in both directions: the
-// server answers a syntax error there, so nothing behind it is applied, and
-// text that is no list at all — what follows a column, alias or table named
-// settings — ends the walk at once. An item is
-//
-//   - a name: a bare word or a quoted identifier, with any `.name` parts;
-//   - then nothing (a value-less item), or `=` / `==` and one value: an
-//     optional sign and one literal or word (a number in any spelling, a
-//     string, a heredoc, DEFAULT, true, …), or one balanced `{…}`, `[…]`
-//     or `(…)` group without a sign (a map, a typed parameter; an array or a
-//     tuple, which the server takes for a name that starts with param_ and
-//     the walk takes for any name);
-//   - followed by a comma, after which the next item is read, or by the end
-//     of the list (settingsItemEnds). In the list between an INSERT's target
-//     and its query (header) FROM ends an item too: a FROM-first query may
-//     follow that list and no other (measured).
-//
-// A refused name the server accepts bare (valuelessSettingRejected excludes
-// the others) is reported when it is itself a complete value-less item.
-// ASC and DESC, which follow a column named settings in an ORDER BY and are
-// no settings (measured), start no list.
-func valuelessRefusedSetting(toks []rawToken, header bool) (name string, hit bool) {
-	for i := 0; ; {
-		end, bare, ok := settingsItem(toks, i, header)
-		if !ok {
-			return "", false
-		}
-		if bare {
-			tok := toks[i]
-			word := strings.ToUpper(tok.Text)
-			if i == 0 && (word == "ASC" || word == "DESC") {
-				return "", false
-			}
-			if end == i+1 && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !valuelessSettingRejected[strings.ToLower(tok.Text)] {
+// refusedSettingAssigned reports the first refused setting assigned (`name =`)
+// among toks: a SQL-bearing name whatever its value, or an analyzer switch
+// whose value is not a true literal. list says that toks start a settings
+// list, where a refused name may also stand without a value.
+func refusedSettingAssigned(toks []rawToken, list bool) (name string, hit bool) {
+	// A refused name written without a value: ClickHouse 26.x reads a bare
+	// setting name in SET / SETTINGS as `= true`. It is one only where the
+	// list expects a name — at its start or after a comma, outside every
+	// bracket, before the keyword that ends the list — so a column of that
+	// name in a query after the list is not a setting.
+	depth, inList, expectName := 0, list, true
+	for i, tok := range toks {
+		switch {
+		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
+			depth++
+		case isClosingBracket(tok.TokenType):
+			depth--
+			inList = inList && depth >= 0
+		case !inList || depth != 0:
+		case tok.TokenType == "COMMA":
+			expectName = true
+		case tok.TokenType == "SEMICOLON" || settingsListEnd(tok):
+			inList = false
+		case expectName:
+			expectName = false
+			if !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !(i+1 < len(toks) && toks[i+1].TokenType == "EQ") {
 				return tok.Text, true
 			}
 		}
-		if end >= len(toks) || toks[end].TokenType != "COMMA" {
-			return "", false
-		}
-		i = end + 1
-	}
-}
-
-// settingsItem reads the one settings item that starts at toks[i], by the
-// item grammar of valuelessRefusedSetting, and returns the index of the token
-// after it. bare reports an item without a value. ok is false when toks[i]
-// starts no item or what follows the item cannot follow one
-// (settingsItemEnds; in an INSERT header, FROM as well).
-func settingsItem(toks []rawToken, i int, header bool) (end int, bare, ok bool) {
-	if i >= len(toks) || !rawTableNameTok(toks[i]) {
-		return i, false, false
-	}
-	for i++; i+1 < len(toks) && toks[i].TokenType == "DOT" && rawTableNameTok(toks[i+1]); {
-		i += 2
-	}
-	bare = i >= len(toks) || toks[i].TokenType != "EQ"
-	if !bare {
-		i++
-		group := map[string]string{"L_BRACKET": "R_BRACKET", "L_PAREN": "R_PAREN"}
-		if i < len(toks) && (toks[i].TokenType == "DASH" || toks[i].TokenType == "PLUS") {
-			i, group = i+1, nil
-		}
-		switch {
-		case i >= len(toks):
-			return i, false, false
-		case toks[i].TokenType == "L_BRACE" || group[toks[i].TokenType] != "":
-			closing := "R_BRACE"
-			if toks[i].TokenType != "L_BRACE" {
-				closing = group[toks[i].TokenType]
-			}
-			after, closed := balancedTokenGroupEnd(toks, i, toks[i].TokenType, closing)
-			if !closed {
-				return i, false, false
-			}
-			i = after
-		case strings.HasSuffix(toks[i].TokenType, "NUMBER"), strings.HasSuffix(toks[i].TokenType, "STRING"), rawTableNameTok(toks[i]):
-			i++
-		default:
-			return i, false, false
-		}
-	}
-	from := header && i < len(toks) && opaqueKeyword(toks[i]) && strings.EqualFold(toks[i].Text, "FROM")
-	return i, bare, from || settingsItemEnds(toks, i)
-}
-
-// settingsItemsEnd returns the index of the token that follows the settings
-// list starting at toks[i]: the list is read item by item with settingsItem,
-// across the commas between items. ok is false when the text is no list.
-// header says the list is an INSERT's header list.
-func settingsItemsEnd(toks []rawToken, i int, header bool) (end int, ok bool) {
-	for {
-		end, _, ok := settingsItem(toks, i, header)
-		if !ok {
-			return 0, false
-		}
-		if end >= len(toks) || toks[end].TokenType != "COMMA" {
-			return end, true
-		}
-		i = end + 1
-	}
-}
-
-// settingsItemEnds reports whether toks[i] can directly follow an item of a
-// settings list: a comma, or the end of the list. Measured on ClickHouse
-// 26.8.37.168 after a bare last item: the end of the text, `;`, a closing
-// bracket (a subquery's clause), FORMAT, UNION / INTERSECT / EXCEPT, INTO
-// OUTFILE, PARALLEL WITH, another SETTINGS clause, the SELECT / WITH / VALUES
-// or parenthesised query of an INSERT, and the COMMENT / AS / EMPTY AS of a
-// CREATE TABLE. LIMIT, ORDER BY, WINDOW and a storage clause are syntax
-// errors there.
-func settingsItemEnds(toks []rawToken, i int) bool {
-	if i >= len(toks) {
-		return true
-	}
-	tok := toks[i]
-	switch tok.TokenType {
-	case "COMMA", "SEMICOLON", "L_PAREN":
-		return true
-	}
-	if isClosingBracket(tok.TokenType) {
-		return true
-	}
-	if !opaqueKeyword(tok) {
-		return false
-	}
-	switch strings.ToUpper(tok.Text) {
-	case "FORMAT", "UNION", "INTERSECT", "EXCEPT", "INTO", "PARALLEL", "SETTINGS",
-		"SELECT", "WITH", "VALUES", "COMMENT", "AS", "EMPTY":
-		return true
-	}
-	return false
-}
-
-// valuelessSettingRejected lists the refused settings ClickHouse 26.8.37.168
-// was measured to reject when written without a value: the ones that are not
-// Bool settings ("has type …, so it cannot be set without a value"), and
-// profile, which a query cannot name at all ("Unknown setting 'profile'").
-// Every other refused name, the prefix and suffix families included, is
-// taken to be settable that way.
-var valuelessSettingRejected = map[string]bool{
-	"additional_table_filters": true, "additional_result_filter": true, "parallel_replicas_custom_key": true,
-	"dialect": true, "polyglot_dialect": true, "compatibility": true, "implicit_table_at_top_level": true,
-	"promql_table": true, "promql_database": true, "profile": true,
-	"select": true, "filter": true, "order": true, "sort": true, "database": true,
-	"format": true, "input_format": true, "output_format": true, "default_format": true,
-	"url_base": true, "s3_base": true,
-	"ai_function_text_default_credentials": true, "ai_function_embedding_default_credentials": true,
-}
-
-// refusedSettingAssigned reports the first refused setting assigned (`name =`)
-// among toks: a SQL-bearing name whatever its value, or an analyzer switch
-// whose value is not a true literal.
-func refusedSettingAssigned(toks []rawToken) (name string, hit bool) {
-	for i, tok := range toks {
 		// An assignment: the denylisted name must be followed by "=", so a
 		// column alias named settings / dialect is not a setting.
 		if tok.TokenType != "STRING" && SQLBearingSetting(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "EQ" {
@@ -959,11 +648,9 @@ func decodeSettingAssignment(item any) SettingAssignment {
 
 // trueLiteralNode is trueLiteralTokens for a structured value: the boolean
 // true, the number literal 1 or a string literal '1' / 'true' (any case).
-// Polyglot's value is decoded, so a string spelled with an escape that
-// decodes to one of those passes here, as it does on the server. Dynamic
-// mode also runs the token backstop (SettingsBackstop), which reads the raw
-// lexeme and is stricter; the metadata-access path asks only this for a
-// parsed statement.
+// Polyglot's value is decoded, so the token backstop (SettingsBackstop),
+// which reads the raw lexeme, is the authority on spelling; this check only
+// keeps the structured path no wider than it.
 func trueLiteralNode(node any) bool {
 	m, ok := node.(map[string]any)
 	if !ok || len(m) != 1 {
