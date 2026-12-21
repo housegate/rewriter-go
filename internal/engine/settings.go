@@ -282,19 +282,94 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 	if err != nil {
 		return "", false
 	}
+	first := true
 	for i, tok := range toks {
-		if opaqueKeyword(tok) && strings.EqualFold(tok.Text, "SETTINGS") {
-			// `SHOW [CHANGED] SETTINGS …` and `CREATE | ALTER | DROP | …
-			// SETTINGS PROFILE …` name the keyword, not a settings list: a
-			// word after it is not a value-less setting.
-			list := true
-			if i > 0 && opaqueKeyword(toks[i-1]) {
-				switch strings.ToUpper(toks[i-1].Text) {
-				case "SHOW", "CHANGED", "CREATE", "REPLACE", "ALTER", "DROP", "EXISTS", "MOVE":
-					list = false
-				}
+		if !opaqueKeyword(tok) || !strings.EqualFold(tok.Text, "SETTINGS") {
+			continue
+		}
+		// The assignment rule reads everything after the first SETTINGS
+		// keyword, whatever that keyword is.
+		if first {
+			first = false
+			if name, hit := refusedSettingAssigned(toks[i+1:]); hit {
+				return name, true
 			}
-			return refusedSettingAssigned(toks[i+1:], list)
+		}
+		// The value-less rule reads every settings list on its own: the
+		// clause of a subquery, of each arm of a set operation, of an INSERT
+		// header and of the query after it, of a CREATE TABLE and of the
+		// query it is created from.
+		if settingsKeywordOpensAList(toks, i) {
+			if name, hit := valuelessRefusedSetting(toks[i+1:]); hit {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// settingsKeywordOpensAList reports whether the SETTINGS keyword toks[i]
+// opens a settings list. It does not in `SHOW [CHANGED] SETTINGS …`, anchored
+// at the statement's head (showSettingsKeyword), and in the `SETTINGS PROFILE
+// | PROFILES` of a CREATE / ALTER / DROP / SHOW / MOVE statement, where the
+// keyword names an object kind. A column or alias spelled like one of those
+// verbs in front of a real SETTINGS clause exempts nothing.
+func settingsKeywordOpensAList(toks []rawToken, i int) bool {
+	if showSettingsKeyword(toks, i) {
+		return false
+	}
+	word := func(j int, words ...string) bool {
+		if j >= len(toks) || !opaqueKeyword(toks[j]) {
+			return false
+		}
+		for _, w := range words {
+			if strings.EqualFold(toks[j].Text, w) {
+				return true
+			}
+		}
+		return false
+	}
+	return !(word(0, "CREATE", "ALTER", "DROP", "SHOW", "MOVE") && word(i+1, "PROFILE", "PROFILES"))
+}
+
+// valuelessRefusedSetting reports a refused setting written without a value
+// in the settings list that toks start: ClickHouse 26.8 reads a bare setting
+// name in SET / SETTINGS as `= true`, in every position that takes a list
+// (measured: a query, a subquery, each arm of a set operation, an INSERT
+// header, a CREATE TABLE, SET; 25.8 accepts it nowhere). A name is one where
+// the list expects it: at its start or after a comma, outside every bracket.
+// The walk stops where the text stops being a list — at the keyword or
+// bracket that ends it, and at a value-less word that is not followed by a
+// comma, which is what follows a column or alias named settings.
+func valuelessRefusedSetting(toks []rawToken) (name string, hit bool) {
+	depth, expectName, valueless := 0, true, false
+	for i, tok := range toks {
+		switch {
+		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
+			if expectName || valueless {
+				return "", false
+			}
+			depth++
+		case isClosingBracket(tok.TokenType):
+			if depth--; depth < 0 {
+				return "", false
+			}
+		case depth != 0:
+		case tok.TokenType == "COMMA":
+			if expectName {
+				return "", false
+			}
+			expectName, valueless = true, false
+		case tok.TokenType == "SEMICOLON" || settingsListEnd(tok):
+			return "", false
+		case expectName:
+			assigned := i+1 < len(toks) && toks[i+1].TokenType == "EQ"
+			if !assigned && !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) {
+				return tok.Text, true
+			}
+			expectName, valueless = false, !assigned
+		case valueless:
+			return "", false
 		}
 	}
 	return "", false
@@ -302,33 +377,9 @@ func SettingsBackstop(e Engine, sql string) (name string, hit bool) {
 
 // refusedSettingAssigned reports the first refused setting assigned (`name =`)
 // among toks: a SQL-bearing name whatever its value, or an analyzer switch
-// whose value is not a true literal. list says that toks start a settings
-// list, where a refused name may also stand without a value.
-func refusedSettingAssigned(toks []rawToken, list bool) (name string, hit bool) {
-	// A refused name written without a value: ClickHouse 26.x reads a bare
-	// setting name in SET / SETTINGS as `= true`. It is one only where the
-	// list expects a name — at its start or after a comma, outside every
-	// bracket, before the keyword that ends the list — so a column of that
-	// name in a query after the list is not a setting.
-	depth, inList, expectName := 0, list, true
+// whose value is not a true literal.
+func refusedSettingAssigned(toks []rawToken) (name string, hit bool) {
 	for i, tok := range toks {
-		switch {
-		case isBracketToken(tok.TokenType) && !isClosingBracket(tok.TokenType):
-			depth++
-		case isClosingBracket(tok.TokenType):
-			depth--
-			inList = inList && depth >= 0
-		case !inList || depth != 0:
-		case tok.TokenType == "COMMA":
-			expectName = true
-		case tok.TokenType == "SEMICOLON" || settingsListEnd(tok):
-			inList = false
-		case expectName:
-			expectName = false
-			if !isStringLiteralToken(tok) && SQLBearingSetting(tok.Text) && !(i+1 < len(toks) && toks[i+1].TokenType == "EQ") {
-				return tok.Text, true
-			}
-		}
 		// An assignment: the denylisted name must be followed by "=", so a
 		// column alias named settings / dialect is not a setting.
 		if tok.TokenType != "STRING" && SQLBearingSetting(tok.Text) && i+1 < len(toks) && toks[i+1].TokenType == "EQ" {

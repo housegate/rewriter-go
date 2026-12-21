@@ -513,3 +513,35 @@ func TestInsertFormatTailGrammarIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// In dynamic mode a refused setting without a value is named by the setting
+// refusal in whichever list of the statement it stands, and the SHOW SETTINGS
+// forms, which open no list, are unaffected.
+func TestTableRef_ValuelessRefusedSettingInAnyList(t *testing.T) {
+	e := newEngine(t)
+	const s3 = "s3_allow_server_credentials_in_user_queries"
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"CREATE TABLE db1.n (changed UInt8) ENGINE = MergeTree ORDER BY changed SETTINGS " + s3,
+			"CREATE TABLE db1.n (v Bool) ENGINE = MergeTree ORDER BY v SETTINGS index_granularity = 8192 AS (SELECT a FROM db1.o) SETTINGS " + s3,
+			"SELECT a FROM db1.o AS changed SETTINGS " + s3,
+			"SELECT a FROM db1.o AS show SETTINGS " + s3,
+			"SELECT a FROM (SELECT a FROM db1.o SETTINGS max_threads = 1) SETTINGS " + s3,
+			"SELECT a FROM db1.o SETTINGS max_threads = 1 UNION ALL SELECT a FROM db1.o SETTINGS " + s3,
+			"SELECT 1 AS settings FROM db1.o SETTINGS " + s3,
+		} {
+			resp, err := doRewrite(e, sql, tablerefOpts(si))
+			if err != nil || resp.GetCode() == pb.RewriteCode_Success {
+				t.Errorf("%s: %q: got %v %s, want a refusal", mode, sql, err, resp.GetCode())
+			} else if want := "table setting " + s3 + " is not accepted"; resp.GetMessage() != want {
+				t.Errorf("%s: %q: message %q, want %q", mode, sql, resp.GetMessage(), want)
+			}
+		}
+		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a AS settings, database FROM db1.o", "")
+		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT a FROM db1.o AS show SETTINGS max_threads = 1", "")
+	}
+	for _, sql := range []string{"SHOW SETTINGS LIKE 'max%'", "SHOW CHANGED SETTINGS", "SHOW CHANGED SETTINGS LIKE 'a%'"} {
+		acceptedAs(t, e, "dynamic", tablerefOpts(false), sql, "")
+	}
+}

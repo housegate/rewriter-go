@@ -38,3 +38,59 @@ func TestSettingsBackstopAnalyzer(t *testing.T) {
 		}
 	}
 }
+
+// A refused setting written without a value is found in every settings list
+// of a statement, each list on its own, and only two forms of the SETTINGS
+// keyword open no list: SHOW [CHANGED] SETTINGS at the statement's head and
+// the SETTINGS PROFILE of a profile statement.
+func TestSettingsBackstopValuelessSettingsInEveryList(t *testing.T) {
+	e := newTestEngine(t)
+	const b = "allow_settings_after_format_in_insert"
+	for sql, want := range map[string]string{
+		// A column or alias spelled like a statement verb exempts nothing.
+		"SELECT * FROM t AS changed SETTINGS " + b:                                         b,
+		"SELECT * FROM t changed SETTINGS " + b:                                            b,
+		"SELECT * FROM t AS show SETTINGS " + b:                                            b,
+		"SELECT * FROM t AS replace SETTINGS " + b:                                         b,
+		"SELECT * FROM t AS move SETTINGS " + b:                                            b,
+		"SELECT * FROM t AS exists SETTINGS " + b:                                          b,
+		"SELECT * FROM t AS create SETTINGS " + b:                                          b,
+		"SELECT * FROM t AS alter SETTINGS " + b:                                           b,
+		"SELECT * FROM t AS drop SETTINGS " + b:                                            b,
+		"SELECT 1 AS changed SETTINGS " + b:                                                b,
+		"SELECT 1 AS show SETTINGS profile":                                                "profile",
+		"CREATE TABLE t (changed UInt8) ENGINE = MergeTree ORDER BY changed SETTINGS " + b: b,
+		// Every list of the statement.
+		"SELECT * FROM (SELECT * FROM t SETTINGS max_threads = 1) SETTINGS " + b:                                                     b,
+		"SELECT * FROM (SELECT * FROM t SETTINGS " + b + ") SETTINGS max_threads = 1":                                                b,
+		"SELECT 1 FROM t SETTINGS max_threads = 1 UNION ALL SELECT 2 FROM t SETTINGS " + b:                                           b,
+		"INSERT INTO t (a) SETTINGS max_threads = 1 SELECT a FROM t SETTINGS " + b:                                                   b,
+		"INSERT INTO t (a) SETTINGS " + b + " SELECT a FROM t SETTINGS max_threads = 1":                                              b,
+		"SELECT 1 AS settings FROM t SETTINGS " + b:                                                                                  b,
+		"SELECT settings FROM t SETTINGS max_threads = 1, " + b:                                                                      b,
+		"CREATE TABLE t (v Bool) ENGINE = MergeTree ORDER BY v SETTINGS index_granularity = 8192 AS (SELECT a FROM o) SETTINGS " + b: b,
+		"CREATE SETTINGS PROFILE p SETTINGS " + b:                                                                                    b,
+		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1, " + b:                                                                   b,
+		// No list, or no refused name in it.
+		"SHOW SETTINGS LIKE 'allow%'":                                                 "",
+		"SHOW CHANGED SETTINGS":                                                       "",
+		"SHOW SETTINGS PROFILES":                                                      "",
+		"SHOW CREATE SETTINGS PROFILE profile":                                        "",
+		"CREATE SETTINGS PROFILE profile SETTINGS max_threads = 1":                    "",
+		"ALTER SETTINGS PROFILE p SETTINGS max_threads = 2":                           "",
+		"DROP SETTINGS PROFILE IF EXISTS database":                                    "",
+		"SELECT 1 AS settings FROM t":                                                 "",
+		"SELECT settings, format FROM t":                                              "",
+		"SELECT a AS settings, database FROM t":                                       "",
+		"SELECT settings.format FROM t AS settings":                                   "",
+		"SELECT format, database FROM t SETTINGS max_threads = 1, max_block_size = 2": "",
+		"SELECT * FROM t SETTINGS max_threads = 1 FORMAT CSV":                         "",
+		"INSERT INTO t (a) SETTINGS max_threads = 1 SELECT a, format FROM t":          "",
+		"SELECT 1 AS show SETTINGS max_threads = 1":                                   "",
+	} {
+		name, hit := SettingsBackstop(e, sql)
+		if hit != (want != "") || name != want {
+			t.Errorf("SettingsBackstop(%q) = %q, %v; want %q", sql, name, hit, want)
+		}
+	}
+}

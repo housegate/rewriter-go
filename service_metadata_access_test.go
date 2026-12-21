@@ -866,3 +866,56 @@ func TestStaticMetadataAccess_InsertFormatTailAndSettingForms(t *testing.T) {
 		}
 	}
 }
+
+// A refused setting written without a value is refused in every settings
+// list of the statement, whatever stands in front of the SETTINGS keyword.
+// Checked on the request alone and with the caller's own rewrite options.
+func TestStaticMetadataAccess_ValuelessRefusedSettingInAnyList(t *testing.T) {
+	svc := metadataService(t)
+	const b = "allow_settings_after_format_in_insert"
+	bare := func(sql string) *pb.RewriteSQLRequest {
+		return &pb.RewriteSQLRequest{Sql: sql, RefuseMetadataAccess: true}
+	}
+	for _, sql := range []string{
+		"SELECT * FROM Transfer AS changed SETTINGS " + b,
+		"SELECT * FROM Transfer changed SETTINGS " + b,
+		"SELECT * FROM Transfer AS show SETTINGS s3_allow_server_credentials_in_user_queries",
+		"SELECT * FROM Transfer AS replace SETTINGS enable_streaming_queries",
+		"SELECT * FROM Transfer AS move SETTINGS enable_streaming_queries",
+		"SELECT * FROM Transfer AS exists SETTINGS enable_streaming_queries",
+		"SELECT * FROM Transfer AS create SETTINGS enable_streaming_queries",
+		"SELECT * FROM Transfer AS alter SETTINGS enable_streaming_queries",
+		"SELECT * FROM Transfer AS drop SETTINGS enable_streaming_queries",
+		"SELECT 1 AS changed SETTINGS " + b,
+		"SELECT * FROM (SELECT * FROM Transfer SETTINGS max_threads = 1) SETTINGS " + b,
+		"SELECT 1 FROM Transfer SETTINGS max_threads = 1 UNION ALL SELECT 2 FROM Transfer SETTINGS " + b,
+		"INSERT INTO Transfer (a) SETTINGS max_threads = 1 SELECT a FROM Transfer SETTINGS " + b,
+		"SELECT 1 AS settings FROM Transfer SETTINGS " + b,
+		"CREATE TABLE copy (changed UInt8) ENGINE = MergeTree ORDER BY changed SETTINGS s3_allow_server_credentials_in_user_queries",
+		"CREATE TABLE copy (v Bool) ENGINE = MergeTree ORDER BY v SETTINGS index_granularity = 8192 AS (SELECT a FROM Transfer) SETTINGS s3_allow_server_credentials_in_user_queries",
+	} {
+		for _, req := range []*pb.RewriteSQLRequest{bare(sql), sentioRequest(sql, true)} {
+			if resp := rewriteReq(t, svc, req); resp.GetCode() == pb.RewriteCode_Success {
+				t.Errorf("%q (%d options): got Success %q, want a refusal", sql, len(req.GetOptions()), resp.GetSqlAfterRewrite())
+			}
+		}
+	}
+	// The SETTINGS keyword of a profile statement, and a column or alias
+	// named settings, open no list.
+	for _, sql := range []string{
+		"CREATE SETTINGS PROFILE p SETTINGS max_threads = 1",
+		"ALTER SETTINGS PROFILE p SETTINGS max_threads = 2",
+		"DROP SETTINGS PROFILE p",
+		"DROP SETTINGS PROFILE IF EXISTS p",
+		"SELECT 1 AS settings FROM Transfer",
+		"SELECT settings FROM Transfer",
+		"SELECT a AS settings, database FROM Transfer",
+		"SELECT settings.format FROM Transfer AS settings",
+		"SELECT 1 AS show SETTINGS max_threads = 1",
+		"SELECT format, database FROM Transfer SETTINGS max_threads = 1, max_block_size = 2",
+	} {
+		if resp := rewriteReq(t, svc, bare(sql)); resp.GetCode() != pb.RewriteCode_Success {
+			t.Errorf("%q: got %v %q, want Success", sql, resp.GetCode(), resp.GetMessage())
+		}
+	}
+}
