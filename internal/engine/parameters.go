@@ -166,6 +166,17 @@ func IdentifierParameterInText(e Engine, sql string) bool {
 	return tokensHoldIdentifierParameter(toks[:len(toks)-1])
 }
 
+// IdentifierParameterToken reports an Identifier query parameter among the
+// tokens of sql. Unlike IdentifierParameterInText it is not a fail-closed
+// scan: text the tokenizer cannot read (an inline FORMAT payload, say) is no
+// hit. It complements HasIdentifierParameter, whose parsed tree shows only a
+// parameter named by an identifier, for a statement that already passed the
+// fail-closed checks of its opaque texts.
+func IdentifierParameterToken(e Engine, sql string) bool {
+	toks, err := tokenizeRaw(e, sql)
+	return err == nil && tokensHoldIdentifierParameter(toks)
+}
+
 // tokensHoldIdentifierParameter scans a token slice for an Identifier query
 // parameter at every L_BRACE using identifierParameterEnd (lexical.go), the
 // same 5-token shape (L_BRACE, identifier, COLON, "Identifier", R_BRACE) the

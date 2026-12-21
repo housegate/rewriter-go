@@ -320,3 +320,28 @@ func TestTableRef_HasColumnInTableRemoteFormsAreRefused(t *testing.T) {
 		acceptedAs(t, e, mode, tablerefOpts(si), "SELECT hasColumnInTable('db1', 'o', 'a')", "SELECT hasColumnInTable('phys', 'db1.o', 'a')")
 	}
 }
+
+// An Identifier query parameter is refused whatever its name is spelled
+// with: ClickHouse also accepts a number, a leading digit and `$` there.
+func TestTableRef_IdentifierParametersWithNonIdentifierNamesAreRefused(t *testing.T) {
+	e := newEngine(t)
+	for _, si := range []bool{false, true} {
+		mode := map[bool]string{false: "dynamic", true: "dynamic+si"}[si]
+		for _, sql := range []string{
+			"SELECT {0:Identifier} FROM db1.o",
+			"SELECT {a$b:Identifier} FROM db1.o",
+			"SELECT {1a:Identifier} FROM db1.o",
+			"SELECT arrayMap({0:Identifier}, [1]) FROM db1.o",
+			"SELECT a FROM db1.o WHERE {0 : Identifier} = 1",
+			"INSERT INTO db1.o SELECT {0:Identifier}",
+			"ALTER TABLE db1.o UPDATE s = {0:Identifier} WHERE 1",
+			"ALTER TABLE db1.o DELETE WHERE {a$b:Identifier} LIKE 'p%'",
+			"ALTER TABLE db1.o MODIFY COLUMN s String DEFAULT {0:Identifier}",
+			"INSERT INTO db1.o (s) SETTINGS max_threads = 1 SELECT {0:Identifier}",
+		} {
+			refusedVerbatim(t, e, mode, tablerefOpts(si), sql)
+		}
+	}
+	acceptedAs(t, e, "dynamic", tablerefOpts(false), "SELECT {n:UInt8}, {'a': 1} FROM db1.o", "")
+	acceptedAs(t, e, "dynamic", tablerefOpts(false), "SELECT '{0:Identifier}' FROM db1.o", "")
+}

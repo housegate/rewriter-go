@@ -2966,16 +2966,31 @@ func systemClusterEnd(toks []rawToken, i int) (int, bool) {
 	return i + 3, true
 }
 
+// identifierParameterEnd reports an Identifier query parameter starting at
+// toks[i] and the index just past it: `{`, a name, `:`, the type word
+// Identifier, `}`. ClickHouse's substitution name is not only an identifier:
+// an unsigned number (`{0:Identifier}`), a name with a leading digit and one
+// holding `$` (`{a$b:Identifier}`) are accepted too, and the tokenizer may
+// split such a name, so the name is any short run of tokens that holds no
+// string literal, brace or colon.
 func identifierParameterEnd(toks []rawToken, i int) (int, bool) {
-	if i < 0 || i+4 >= len(toks) {
+	if i < 0 || i >= len(toks) || toks[i].TokenType != "L_BRACE" {
 		return i, false
 	}
-	if toks[i].TokenType != "L_BRACE" || !isIdentifierCandidate(toks[i+1]) ||
-		toks[i+2].TokenType != "COLON" || toks[i+3].Text != "Identifier" ||
-		toks[i+4].TokenType != "R_BRACE" {
+	const maxNameTokens = 8
+	j := i + 1
+	for j < len(toks) && j-i <= maxNameTokens {
+		tt := toks[j].TokenType
+		if tt == "COLON" || tt == "L_BRACE" || tt == "R_BRACE" || isStringLiteralToken(toks[j]) {
+			break
+		}
+		j++
+	}
+	if j == i+1 || j+2 >= len(toks) || toks[j].TokenType != "COLON" ||
+		toks[j+1].Text != "Identifier" || toks[j+2].TokenType != "R_BRACE" {
 		return i, false
 	}
-	return i + 5, true
+	return j + 3, true
 }
 
 func keywordAt(toks []rawToken, i int, word string) bool {

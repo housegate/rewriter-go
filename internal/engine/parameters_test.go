@@ -118,3 +118,30 @@ func TestIdentifierParameterInText(t *testing.T) {
 		}
 	}
 }
+
+// A substitution name is not only an identifier: a number, a leading digit
+// and `$` are accepted by ClickHouse, with any whitespace around the parts.
+// A map literal with a string key, or another type name, is not an
+// Identifier parameter.
+func TestIdentifierParameterInText_nonIdentifierNames(t *testing.T) {
+	e := newTestEngine(t)
+	for text, want := range map[string]bool{
+		"UPDATE s = {0:Identifier} WHERE 1":        true,
+		"UPDATE s = {42 : Identifier} WHERE 1":     true,
+		"UPDATE s = {1a:Identifier} WHERE 1":       true,
+		"UPDATE s = {a$b:Identifier} WHERE 1":      true,
+		"UPDATE s = {$a:Identifier} WHERE 1":       true,
+		"UPDATE s = {\n0\t:\nIdentifier } WHERE 1": true,
+		"DELETE WHERE {`a b`:Identifier} = 1":      true,
+		"DELETE WHERE {p:Identifier} = 1":          true,
+		"UPDATE s = {0:UInt8} WHERE 1":             false,
+		"UPDATE s = {'a':Identifier} WHERE 1":      false,
+		"UPDATE s = {a:String} WHERE 1":            false,
+		"UPDATE s = '{0:Identifier}' WHERE 1":      false,
+		"UPDATE s = {:Identifier} WHERE 1":         false,
+	} {
+		if got := IdentifierParameterInText(e, text); got != want {
+			t.Errorf("IdentifierParameterInText(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
