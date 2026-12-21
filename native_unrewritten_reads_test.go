@@ -79,3 +79,44 @@ func TestTableRef_ProjectionExemptionCannotCarryAnotherTablesRead(t *testing.T) 
 			"CREATE MATERIALIZED VIEW db1.mv (a UInt8, PROJECTION p (SELECT a ORDER BY a)) ENGINE = MergeTree ORDER BY a AS SELECT 1 AS a", "")
 	}
 }
+
+// In static mode a write verb separated from its object keyword by a comment
+// or other whitespace is the same statement: its tables are rewritten, and
+// the statements static mode refuses stay refused.
+func TestStatic_WriteVerbsAreRecognisedAcrossCommentsAndWhitespace(t *testing.T) {
+	e := newEngine(t)
+	opts := staticTableMapOpts(map[string]string{"db.x": "y", "db.z": "w"})
+	for sql, want := range map[string]string{
+		"RENAME TABLE db.x TO db.z":                         "RENAME TABLE db.y TO db.w",
+		"RENAME/*x*/TABLE db.x TO db.z":                     "RENAME/*x*/TABLE db.y TO db.w",
+		"RENAME\n-- c\nTABLE db.x TO db.z":                  "RENAME\n-- c\nTABLE db.y TO db.w",
+		"EXCHANGE/*x*/TABLES db.x AND db.z":                 "EXCHANGE/*x*/TABLES db.y AND db.w",
+		"EXCHANGE\tTABLES db.x AND db.z":                    "EXCHANGE\tTABLES db.y AND db.w",
+		"ALTER /* x */ TABLE db.x UPDATE a = 1 WHERE 1":     "ALTER /* x */ TABLE db.y UPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x /*c*/UPDATE/*c*/ a = 1 WHERE 1":   "ALTER TABLE db.y /*c*/UPDATE/*c*/ a = 1 WHERE 1",
+		"ALTER\tTABLE\ndb.x\nUPDATE a = 1 WHERE 1":          "ALTER\tTABLE\ndb.y\nUPDATE a = 1 WHERE 1",
+		"ALTER TABLE db.x MOVE PARTITION 'p' TO DISK 'd'":   "ALTER TABLE db.y MOVE PARTITION 'p' TO DISK 'd'",
+		"ALTER TABLE db.x FETCH PARTITION 'p' FROM '/zk/p'": "ALTER TABLE db.y FETCH PARTITION 'p' FROM '/zk/p'",
+	} {
+		acceptedAs(t, e, "static", opts, sql, want)
+	}
+	for _, sql := range []string{
+		"DETACH /* x */ TABLE db.x",
+		"DETACH/**/TEMPORARY/**/TABLE t",
+		"DETACH\nVIEW db.x",
+		"ATTACH /* x */ TABLE db.x",
+		"DROP /* x */ DICTIONARY db.d",
+		"DROP\tDICTIONARY db.d",
+		"RENAME /* x */ DATABASE a TO b",
+		"RENAME/**/DICTIONARY db.x TO db.z",
+		"EXCHANGE -- c\nDICTIONARIES db.x AND db.z",
+		"OPTIMIZE/**/TABLE db.x",
+		"ALTER TABLE db.x ATTACH PARTITION 'p'\nFROM db.z",
+		"ALTER TABLE db.x ATTACH PARTITION 'p' /* c */ FROM db.z",
+		"ALTER TABLE db.x REPLACE PARTITION 'p'\tFROM db.z",
+		"ALTER TABLE db.x MOVE PARTITION 'p' TO\tTABLE db.z",
+		"ALTER TABLE db.x MOVE PARTITION 'p' TO /* c */ TABLE db.z",
+	} {
+		refusedVerbatim(t, e, "static", opts, sql)
+	}
+}

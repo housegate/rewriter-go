@@ -1612,3 +1612,79 @@ func TestSpliceRawTables_dottedDynamicNameQuoted(t *testing.T) {
 		t.Errorf("dotted dynamic name not preserved as single identifier: out=%q refs=%+v", out, refs)
 	}
 }
+
+// The command verbs are matched on lexical tokens: a comment or any
+// whitespace between two keywords is not part of either, so it cannot turn a
+// table write into an unclassified statement that static mode forwards as
+// written. A word inside a string, a quoted identifier or a comment is not a
+// keyword.
+func TestClassifyWriteCommand_keywordsAreLexicalTokens(t *testing.T) {
+	cases := []struct {
+		sql string
+		sub CommandSub
+	}{
+		{"RENAME/*x*/TABLE db1.t1 TO db1.t2", CmdRename},
+		{"RENAME\tTABLE db1.t1 TO db1.t2", CmdRename},
+		{"RENAME\n-- c\nTABLE db1.t1 TO db1.t2", CmdRename},
+		{"rename /* a */ /* b */ table db1.t1 to db1.t2", CmdRename},
+		{"RENAME /* TABLE */ DATABASE a TO b", CmdBareReject},
+		{"RENAME/**/DICTIONARY db.d1 TO db.d2", CmdBareReject},
+		{"EXCHANGE/*x*/TABLES db1.t1 AND db1.t2", CmdExchange},
+		{"EXCHANGE\r\nTABLES db1.t1 AND db1.t2", CmdExchange},
+		{"EXCHANGE /* TABLES */ DICTIONARIES db.d1 AND db.d2", CmdBareReject},
+		{"ALTER /* x */ TABLE db1.t1 UPDATE a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER\tTABLE db1.t1 /*c*/UPDATE/*c*/ a = 1 WHERE 1", CmdAlterUpdate},
+		{"ALTER TABLE db1.t1\nUPDATE\na = 1 WHERE 1", CmdAlterUpdate},
+		{"DETACH /* x */ TABLE db1.t1", CmdBareReject},
+		{"DETACH\nVIEW db1.v", CmdBareReject},
+		{"DETACH/**/TEMPORARY/**/TABLE t", CmdBareReject},
+		{"DETACH -- c\nMATERIALIZED\tVIEW db1.v", CmdBareReject},
+		{"DETACH /* x */ DATABASE db", CmdBareReject},
+		{"DETACH\tDICTIONARY db.d", CmdBareReject},
+		{"ATTACH /* x */ TABLE db1.t1", CmdBareReject},
+		{"ATTACH/**/DATABASE db", CmdBareReject},
+		{"DROP /* x */ DICTIONARY db1.d", CmdBareReject},
+		{"DROP\nDICTIONARY db1.d", CmdBareReject},
+		{"OPTIMIZE/**/TABLE db1.t", CmdBareReject},
+		// Not a keyword: inside a comment, a string or a quoted identifier.
+		{"ATTACH /* TABLE */ GRANT SELECT ON db.t TO u", CmdNone},
+		{"DROP /* DICTIONARY */ USER u", CmdNone},
+		{"ALTER USER `UPDATE` IDENTIFIED BY 'TABLE'", CmdNone},
+		{"SHOW CREATE /* RENAME TABLE */ TABLE db.t", CmdNone},
+	}
+	for _, c := range cases {
+		if got := classifyWriteCommand(c.sql); got != c.sub {
+			t.Errorf("classifyWriteCommand(%q)=%q want %q", c.sql, got, c.sub)
+		}
+	}
+}
+
+// The cross-table partition actions are recognised whatever separates their
+// words; the single-table forms and FETCH (a Keeper path) stay accepted.
+func TestRawActionIsCrossTable_wordSeparators(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"ATTACH PARTITION 'p' FROM other_db.secret":          true,
+		"ATTACH PARTITION 'p'\nFROM other_db.secret":         true,
+		"ATTACH\tPARTITION 'p'\tFROM\tother_db.secret":       true,
+		"ATTACH PARTITION 'p'/* c */FROM/* c */other.s":      true,
+		"attach part 'x' from other_db.secret":               true,
+		"REPLACE PARTITION 'p'\r\nFROM other_db.secret":      true,
+		"REPLACE/**/PARTITION 'p' FROM other_db.secret":      true,
+		"MOVE PARTITION 'p' TO TABLE other_db.target":        true,
+		"MOVE PARTITION 'p' TO\tTABLE other_db.target":       true,
+		"MOVE PARTITION 'p' TO\n/* c */\nTABLE other.target": true,
+		"MOVE\nPART 'x' TO -- c\nTABLE other_db.target":      true,
+		"ATTACH PARTITION 'p'":                               false,
+		"ATTACH PART 'x'":                                    false,
+		"MOVE PARTITION 'p' TO DISK 'd'":                     false,
+		"MOVE PARTITION 'p' TO VOLUME 'v'":                   false,
+		"MOVE PARTITION 'to table x' TO DISK 'd'":            false,
+		"FETCH PARTITION 'p' FROM '/zk/path'":                false,
+		"DROP PARTITION 'p'":                                 false,
+		"MODIFY COMMENT 'attach partition from x'":           false,
+	} {
+		if got := rawActionIsCrossTable(sql); got != want {
+			t.Errorf("rawActionIsCrossTable(%q) = %v, want %v", sql, got, want)
+		}
+	}
+}

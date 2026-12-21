@@ -1495,7 +1495,11 @@ func opaqueLiveViewSecurityAtomEnd(toks []string, i int) int {
 // and every quoted form becomes one opaque token. It intentionally does not
 // call Engine.Tokenize; that is the failure boundary this prefilter protects.
 func opaqueSQLPrefixTokens(sql string) []string {
-	const maxTokens = 512
+	return opaqueSQLTokens(sql, 512)
+}
+
+// opaqueSQLTokens is opaqueSQLPrefixTokens with a caller-chosen token bound.
+func opaqueSQLTokens(sql string, maxTokens int) []string {
 	toks := make([]string, 0, 24)
 	for i := 0; i < len(sql) && len(toks) < maxTokens; {
 		switch {

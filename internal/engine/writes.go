@@ -978,10 +978,33 @@ func alterHasCrossTableRef(body map[string]any) bool {
 func rawActionIsCrossTable(sql string) bool {
 	u := strings.ToUpper(strings.TrimSpace(sql))
 	if strings.HasPrefix(u, "ATTACH ") || strings.HasPrefix(u, "REPLACE ") {
-		return strings.Contains(u, " FROM ")
+		if strings.Contains(u, " FROM ") {
+			return true
+		}
 	}
-	if strings.HasPrefix(u, "MOVE ") {
-		return strings.Contains(u, " TO TABLE ")
+	if strings.HasPrefix(u, "MOVE ") && strings.Contains(u, " TO TABLE ") {
+		return true
+	}
+	// The same forms on lexical tokens, so the match does not depend on the
+	// action text separating its words with exactly one space: a newline, a
+	// tab or a comment between them is the same action.
+	toks := opaqueSQLTokens(sql, len(sql))
+	if len(toks) == 0 {
+		return false
+	}
+	switch toks[0] {
+	case "ATTACH", "REPLACE":
+		for _, tok := range toks[1:] {
+			if tok == "FROM" {
+				return true
+			}
+		}
+	case "MOVE":
+		for i := 1; i+1 < len(toks); i++ {
+			if toks[i] == "TO" && toks[i+1] == "TABLE" {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1028,34 +1051,44 @@ func structuredActionRefsTable(payload map[string]any) bool {
 // the retained reject prefixes never catch one (there is no RENAME USER, no
 // EXCHANGE USER; DETACH is only table/view/dictionary). Verified via probe.
 func classifyWriteCommand(sql string) CommandSub {
-	// The text is the original statement (decodeASTIdentifiers), so collapse
-	// whitespace runs before the keyword-prefix match.
-	u := strings.ToUpper(strings.Join(strings.Fields(sql), " "))
+	// The text is the original statement (decodeASTIdentifiers), so the
+	// keywords are matched on its lexical tokens: a comment or any whitespace
+	// between two of them (`RENAME/*x*/TABLE`, `DETACH /* x */ TABLE`) is not
+	// part of either, exactly as ClickHouse reads the statement.
+	toks := opaqueSQLTokens(sql, len(sql))
+	word := func(i int, prefix string) bool {
+		return i < len(toks) && strings.HasPrefix(toks[i], prefix)
+	}
+	first := ""
+	if len(toks) > 0 {
+		first = toks[0]
+	}
 	switch {
 	// Accepted table forms FIRST — the reject prefixes below (RENAME / EXCHANGE)
 	// would otherwise swallow them.
-	case strings.HasPrefix(u, "RENAME TABLE"):
+	case first == "RENAME" && word(1, "TABLE"):
 		return CmdRename
-	case strings.HasPrefix(u, "RENAME "): // RENAME DATABASE / RENAME DICTIONARY → reject (writes.cc:564-572)
+	case first == "RENAME" && len(toks) > 1: // RENAME DATABASE / RENAME DICTIONARY → reject (writes.cc:564-572)
 		return CmdBareReject
-	case strings.HasPrefix(u, "EXCHANGE TABLE"): // EXCHANGE TABLES
+	case first == "EXCHANGE" && word(1, "TABLE"): // EXCHANGE TABLES
 		return CmdExchange
-	case strings.HasPrefix(u, "EXCHANGE "): // EXCHANGE DICTIONARIES → reject
+	case first == "EXCHANGE" && len(toks) > 1: // EXCHANGE DICTIONARIES → reject
 		return CmdBareReject
-	case strings.HasPrefix(u, "ALTER TABLE") && containsWord(u, "UPDATE"):
+	case first == "ALTER" && word(1, "TABLE") && (hasWord(toks, "UPDATE") || containsWord(strings.ToUpper(sql), "UPDATE")):
+		// The whitespace-delimited match is kept beside the lexical one so
+		// that no text classified as an UPDATE before stops being one.
 		return CmdAlterUpdate
-	case attachDetachDDL(u, "DETACH"): // DETACH TABLE/VIEW/DB/DICTIONARY
+	case attachDetachDDL(toks, "DETACH"): // DETACH TABLE/VIEW/DB/DICTIONARY
 		return CmdBareReject
-	case attachDetachDDL(u, "ATTACH"): // ATTACH GRANT deliberately falls through
+	case attachDetachDDL(toks, "ATTACH"): // ATTACH GRANT deliberately falls through
 		return CmdBareReject
-	case strings.HasPrefix(u, "DROP DICTIONARY"): // ONLY DICTIONARY → reject (writes.cc:387-389).
+	case first == "DROP" && word(1, "DICTIONARY"): // ONLY DICTIONARY → reject (writes.cc:387-389).
 		// DROP TABLE/VIEW/DATABASE are STRUCTURED nodes (never here); DROP
 		// USER/ROLE/QUOTA/ROW POLICY/SETTINGS PROFILE/NAMED COLLECTION are
 		// access-entity DDL C++ passes through → fall to CmdNone default below.
 		return CmdBareReject
-	case strings.HasPrefix(u, "OPTIMIZE"), strings.HasPrefix(u, "UNDROP"),
-		strings.HasPrefix(u, "MOVE"), strings.HasPrefix(u, "BACKUP"),
-		strings.HasPrefix(u, "RESTORE"), strings.HasPrefix(u, "KILL"):
+	case word(0, "OPTIMIZE"), word(0, "UNDROP"), word(0, "MOVE"), word(0, "BACKUP"),
+		word(0, "RESTORE"), word(0, "KILL"):
 		return CmdBareReject
 	default:
 		// USE / SHOW / SHOW CREATE / GRANT / REVOKE / EXISTS + ALL access-entity
@@ -1065,18 +1098,20 @@ func classifyWriteCommand(sql string) CommandSub {
 	}
 }
 
-func attachDetachDDL(upperSQL, verb string) bool {
-	if !strings.HasPrefix(upperSQL, verb+" ") {
+// attachDetachDDL reports, over a statement's lexical tokens, verb followed
+// by TABLE / TEMPORARY TABLE / VIEW / MATERIALIZED VIEW / DATABASE /
+// DICTIONARY.
+func attachDetachDDL(toks []string, verb string) bool {
+	if len(toks) < 2 || toks[0] != verb {
 		return false
 	}
-	rest := strings.TrimSpace(strings.TrimPrefix(upperSQL, verb))
-	for _, prefix := range []string{
-		"TABLE ", "TEMPORARY TABLE ", "VIEW ", "MATERIALIZED VIEW ",
-		"DATABASE ", "DICTIONARY ",
-	} {
-		if strings.HasPrefix(rest, prefix) {
-			return true
-		}
+	switch toks[1] {
+	case "TABLE", "VIEW", "DATABASE", "DICTIONARY":
+		return true
+	case "TEMPORARY":
+		return len(toks) > 2 && toks[2] == "TABLE"
+	case "MATERIALIZED":
+		return len(toks) > 2 && toks[2] == "VIEW"
 	}
 	return false
 }
@@ -1086,6 +1121,17 @@ func attachDetachDDL(upperSQL, verb string) bool {
 func containsWord(haystack, word string) bool {
 	for _, f := range strings.Fields(haystack) {
 		if f == word {
+			return true
+		}
+	}
+	return false
+}
+
+// hasWord reports whether a statement's lexical tokens hold word as an
+// unquoted word (never UPDATE inside an identifier, a string or a comment).
+func hasWord(toks []string, word string) bool {
+	for _, tok := range toks {
+		if tok == word {
 			return true
 		}
 	}
