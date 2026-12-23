@@ -81,6 +81,7 @@ jobs:
 
   release:
     needs: [version, ffi]
+    environment: release
     permissions:
       contents: write
     runs-on: ubuntu-latest
