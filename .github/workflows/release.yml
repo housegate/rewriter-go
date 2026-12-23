@@ -18,36 +18,35 @@ on:
         default: '0'
         required: false
 
+# Queue dispatches sequentially without cancelling pending runs while an
+# earlier run waits for `release` environment approval.
 concurrency:
   group: release
+  queue: max
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  version:
+  validate:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.next.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0 # next-version.sh needs all tags and their dates
-      - id: next
+      - name: Validate ref and major input
         env:
           MAJOR: ${{ inputs.major }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
-          v=$(scripts/next-version.sh "$MAJOR")
-          [[ "$v" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "next release: v$v"
+          major=${MAJOR:-0}
+          if ! [[ "$major" =~ ^[0-9]+$ ]]; then
+            echo "error: major must be a non-negative integer" >&2
+            exit 2
+          fi
 
   ffi:
-    needs: version
+    needs: validate
     strategy:
       matrix:
         include:
@@ -80,13 +79,17 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, ffi]
+    needs: [validate, ffi]
+    if: github.ref == 'refs/heads/main'
     environment: release
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # next-version.sh needs all tags and their dates
+          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -96,12 +99,20 @@ jobs:
           cd dist
           sha256sum libpolyglot_sql_ffi-* > SHA256SUMS
           cat SHA256SUMS
-      - env:
+      - name: Compute next version, tag, and publish release
+        env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.version.outputs.version }}
+          MAJOR: ${{ inputs.major }}
         # Annotated tag: next-version.sh reads the release day from the tag's
         # creatordate, so the tag must carry a tagger date (not be lightweight).
+        # Compute the version here (after environment approval) so the Asia/Shanghai
+        # day rule matches the tag's creatordate and sees any tags created earlier.
         run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          VERSION=$(scripts/next-version.sh "$MAJOR")
+          [[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          echo "next release: v$VERSION"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v$VERSION" -m "release v$VERSION"
