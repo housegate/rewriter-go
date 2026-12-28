@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrNotParsedInFull marks a statement Polyglot accepted without consuming
@@ -41,6 +42,11 @@ var ErrNotParsedInFull = errors.New("engine: parse: statement was not parsed in 
 // whitespace may separate the tokens of plain INSERT … VALUES rows, from the
 // first row's '(' on, and the tokens of the opaque text of an INSERT whose
 // column list is followed by SETTINGS, from that keyword on.
+//
+// `<statement> PARALLEL WITH <statement>` is refused whatever the first
+// statement is (parallelWithStatement): Polyglot keeps the whole chain as the
+// opaque text of a command node or a raw ALTER action, so the cut in step 2
+// cannot see that the second statement was never read.
 func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	toks, err := tokenizeRaw(e, sql)
 	if err != nil {
@@ -108,6 +114,9 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	if herr := rejectHashGluedTokens(toks, len(toks)); herr != nil {
 		return herr
 	}
+	if i := parallelWithStatement(toks); i >= 0 {
+		return fmt.Errorf("%w: a second statement follows %q", ErrNotParsedInFull, excerpt(sql[toks[i].Span.Start:]))
+	}
 	for len(toks) > 0 && toks[len(toks)-1].TokenType == "SEMICOLON" {
 		toks = toks[:len(toks)-1]
 	}
@@ -129,6 +138,63 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 	}
 	stop := firstIgnoredToken(e, sql, ast, toks[:last+1])
 	return fmt.Errorf("%w: the parser stopped before %q", ErrNotParsedInFull, excerpt(sql[toks[stop].Span.Start:]))
+}
+
+// parallelWithStatement returns the index of the PARALLEL keyword of a
+// `<statement> PARALLEL WITH <statement>` chain, or -1. ClickHouse runs every
+// statement of the chain, and no handler models more than the first. An alias
+// or a name spelled parallel may stand before a WITH modifier of its SELECT
+// (`… FROM parallel WITH TOTALS`, `ORDER BY parallel WITH FILL`); none of the
+// four modifier words starts a statement, so those are not chains. Neither is
+// the target of an INSERT whose query starts with a WITH clause.
+func parallelWithStatement(toks []rawToken) int {
+	target := insertTargetName(toks)
+	for i := 0; i+1 < len(toks); i++ {
+		if i == target {
+			continue
+		}
+		if !unquotedKeyword(toks[i], "PARALLEL") || !unquotedKeyword(toks[i+1], "WITH") {
+			continue
+		}
+		if i+2 < len(toks) && unquotedKeyword(toks[i+2], "TOTALS", "ROLLUP", "CUBE", "FILL") {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// insertTargetName returns the index of the table's own name in `INSERT INTO
+// [TABLE] [db.]name`, or -1 when toks do not start that way.
+func insertTargetName(toks []rawToken) int {
+	i := 2
+	if len(toks) <= i || !unquotedKeyword(toks[0], "INSERT") || !unquotedKeyword(toks[1], "INTO") {
+		return -1
+	}
+	if unquotedKeyword(toks[i], "TABLE") && i+1 < len(toks) && rawTableNameTok(toks[i+1]) {
+		i++
+	}
+	if i+2 < len(toks) && toks[i+1].TokenType == "DOT" {
+		i += 2
+	}
+	if !rawTableNameTok(toks[i]) {
+		return -1
+	}
+	return i
+}
+
+// unquotedKeyword reports whether tok spells one of words outside a string
+// literal and a quoted identifier, in any case.
+func unquotedKeyword(tok rawToken, words ...string) bool {
+	if !opaqueKeyword(tok) {
+		return false
+	}
+	for _, w := range words {
+		if strings.EqualFold(tok.Text, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // firstIgnoredToken finds, by binary search over the cut points of toks, the

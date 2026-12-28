@@ -63,17 +63,35 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 	// the main SELECT's AST (pre-injection), so body-to-body refs are NOT followed.
 	// Parse failures are recorded for ALL aliases regardless of reference
 	// (mirrors select.cc:775 — parseCTEMapToAST records all failures upfront).
+	// Every body must be one whole query, and each body the query references
+	// passes the statement's own checks (rejectCTEBody) before it is injected.
+	var injectedSQL []string // the text of every injected body
 	for _, o := range opts {
 		if o.GetOp() != pb.RewriteOp_CommonTableExprRewrite {
 			continue
 		}
 		// Step 1: parse all bodies; record all parse failures (not just referenced ones).
 		allBodies := map[string]engine.AST{}
-		for alias, cte := range o.GetCommonTableExprArgs().GetCteMap() {
-			body, perr := e.ParseOne(cte.GetSql())
-			if perr != nil {
+		partial := map[string]bool{} // parsed, but not in full
+		cteMap := o.GetCommonTableExprArgs().GetCteMap()
+		aliases := make([]string, 0, len(cteMap))
+		for alias := range cteMap {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases) // the first refusal does not depend on map order
+		for _, alias := range aliases {
+			body, whole, ok := parseCTEBody(e, cteMap[alias].GetSql())
+			if !ok || !whole {
 				resp.FailedCteAliases = append(resp.FailedCteAliases, alias)
+				sort.Strings(resp.FailedCteAliases) // across options, on every return path
+				if ok {
+					partial[alias] = true
+				}
 				continue
+			}
+			if !engine.IsReadQuery(body) {
+				rejectInvalid(resp, cteBodyNotQueryMessage(alias))
+				return ast, resp, nil
 			}
 			allBodies[alias] = body
 		}
@@ -83,6 +101,22 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 		bareNames, berr := engine.BareTableNames(ast)
 		if berr != nil {
 			return nil, nil, berr
+		}
+
+		// A partly read body is refused only where the option's alias is what the
+		// name reads: a CTE of the statement's own may shadow it.
+		if len(partial) > 0 {
+			tables, terr := engine.CollectSelectTables(ast)
+			if terr != nil {
+				return nil, nil, terr
+			}
+			for _, t := range tables {
+				if t.DB == "" && partial[t.Table] {
+					rejectUnsupported(resp, engine.UnsupportedStatementMessage)
+					resp.SqlAfterRewrite = ""
+					return ast, resp, nil
+				}
+			}
 		}
 
 		// Step 3: seed referenced set — only aliases that appear as bare refs.
@@ -95,8 +129,20 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 
 		// Step 4: build the referenced-only bodies map for injection.
 		bodies := map[string]engine.AST{}
-		for alias := range referenced {
+		for _, alias := range aliases {
+			if !referenced[alias] {
+				continue
+			}
+			rejected, rerr := rejectCTEBody(e, allBodies[alias], cteMap[alias].GetSql(), opts, sel)
+			if rerr != nil {
+				return nil, nil, rerr
+			}
+			if rejected != nil {
+				rejected.FailedCteAliases = resp.FailedCteAliases
+				return ast, rejected, nil
+			}
 			bodies[alias] = allBodies[alias]
+			injectedSQL = append(injectedSQL, cteMap[alias].GetSql())
 		}
 
 		if len(bodies) > 0 {
@@ -106,7 +152,6 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 			}
 		}
 	}
-	sort.Strings(resp.FailedCteAliases) // deterministic order
 
 	originals, err := engine.CollectSelectTables(ast)
 	if err != nil {
@@ -199,12 +244,20 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 				break
 			}
 		}
-		if !modified && len(sourceSQL) > 0 {
-			withOffsetTargets, oerr := engine.WithOffsetTargets(e, sourceSQL[0])
+		// These two read text: the statement's own, and that of each injected body.
+		texts := injectedSQL
+		if len(sourceSQL) > 0 {
+			texts = append([]string{sourceSQL[0]}, injectedSQL...)
+		}
+		for _, text := range texts {
+			if modified {
+				break
+			}
+			withOffsetTargets, oerr := engine.WithOffsetTargets(e, text)
 			if oerr != nil {
 				return nil, nil, oerr
 			}
-			prewhereTargets, perr := engine.PrewhereTargets(e, sourceSQL[0])
+			prewhereTargets, perr := engine.PrewhereTargets(e, text)
 			if perr != nil {
 				return nil, nil, perr
 			}

@@ -1531,8 +1531,9 @@ func alterActionStart(tok rawToken) bool {
 }
 
 // rawCommandTailIsPlain reports whether the tokens after the last RENAME /
-// EXCHANGE pair are only `ON CLUSTER <name>`, `SYNC`, a `SETTINGS` clause and
-// semicolons. Anything else would be a table position the scan did not read.
+// EXCHANGE pair are only `ON CLUSTER <name>`, `SYNC`, one final `SETTINGS`
+// clause and semicolons. Anything else would be a table position the scan did
+// not read.
 func rawCommandTailIsPlain(toks []rawToken) bool {
 	for i := 0; i < len(toks); i++ {
 		tk := toks[i]
@@ -1548,8 +1549,35 @@ func rawCommandTailIsPlain(toks []rawToken) bool {
 			i += 2
 		case tk.TokenType != "QUOTED_IDENTIFIER" && strings.EqualFold(tk.Text, "SYNC"):
 		case tk.TokenType != "QUOTED_IDENTIFIER" && strings.EqualFold(tk.Text, "SETTINGS"):
-			return true // R5 vets the clause
+			return settingsTailIsPlain(toks[i+1:])
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// settingsTailIsPlain reports whether toks, the tokens after a SETTINGS
+// keyword, are one `name = value [, …]` list whose every value is a single
+// value, and nothing but semicolons after it. Which names are allowed is R5's
+// question; this one only proves that the list hides no further grammar, in
+// static mode too, where R5 does not run.
+func settingsTailIsPlain(toks []rawToken) bool {
+	assignments, end, ok := parseSettingAssignments(toks, 0)
+	if !ok {
+		return false
+	}
+	for _, a := range assignments {
+		if !a.OneValue {
+			return false
+		}
+	}
+	return onlySemicolons(toks[end:])
+}
+
+func onlySemicolons(toks []rawToken) bool {
+	for _, tk := range toks {
+		if tk.TokenType != "SEMICOLON" {
 			return false
 		}
 	}
@@ -1584,6 +1612,28 @@ func RawTableRefs(e Engine, ast AST) ([]TableTarget, CommandSub, error) {
 		out = append(out, s.Target)
 	}
 	return out, sub, nil
+}
+
+// RawAlterIsCrossTable reports whether an ALTER TABLE … UPDATE command also
+// carries an action that names a second table (`…, ATTACH PARTITION p FROM
+// other`), which RawTableRefs does not report. It is alterHasCrossTableRef for
+// the ALTER forms Polyglot keeps as opaque text.
+func RawAlterIsCrossTable(e Engine, ast AST) (bool, error) {
+	_, body, _, err := bodyOf(ast)
+	if err != nil {
+		return false, err
+	}
+	raw, _ := body["this"].(string)
+	toks, err := tokenizeRaw(e, raw)
+	if err != nil {
+		return false, err
+	}
+	for _, action := range opaqueActionSegments(toks) {
+		if opaqueCrossTableAction(action) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ErrRawTargetUnparsed reports a tier-C raw command whose table positions do

@@ -490,7 +490,7 @@ func truncateObjectIsTable(sql string) bool {
 func dispatchAlter(e engine.Engine, ast engine.AST, info engine.WriteInfo, sel nameresolve.Selection) (*pb.RewriteSQLResponse, bool, error) {
 	resp := newWriteResp(pb.StatementType_STATEMENT_TYPE_ALTER_TABLE)
 	if info.CrossTable {
-		rejectUnsupported(resp, "ALTER TABLE with cross-table reference (ATTACH/REPLACE/FETCH PARTITION FROM, MOVE PARTITION TO TABLE) is not supported")
+		rejectUnsupported(resp, alterCrossTableMessage)
 		return resp, true, nil
 	}
 	return finishStructured(e, ast, info, sel, resp)
@@ -772,6 +772,8 @@ func dispatchCommand(e engine.Engine, ast engine.AST, sql string, info engine.Wr
 	}
 }
 
+const alterCrossTableMessage = "ALTER TABLE with cross-table reference (ATTACH/REPLACE/FETCH PARTITION FROM, MOVE PARTITION TO TABLE) is not supported"
+
 // dispatchRawTables ports the C++ RENAME/EXCHANGE block (writes.cc:563-587) plus
 // ALTER…UPDATE, all of which parse to an opaque command node with NO structured
 // table refs. It reads the table refs out of the raw SQL (RawTableRefs), strict-
@@ -793,6 +795,18 @@ func dispatchRawTables(e engine.Engine, ast engine.AST, sql string, info engine.
 	}
 	resp := newWriteResp(stmt)
 
+	if info.Sub == engine.CmdAlterUpdate {
+		// As dispatchAlter refuses it on a structured ALTER, in every mode.
+		crossTable, err := engine.RawAlterIsCrossTable(e, ast)
+		if err != nil {
+			return nil, false, err
+		}
+		if crossTable {
+			rejectUnsupported(resp, alterCrossTableMessage)
+			resp.SqlAfterRewrite = sql
+			return resp, true, nil
+		}
+	}
 	targets, _, err := engine.RawTableRefs(e, ast)
 	if err != nil && !errors.Is(err, engine.ErrRawTargetUnparsed) {
 		return nil, false, err

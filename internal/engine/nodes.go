@@ -383,13 +383,17 @@ func CreateTableStorage(e Engine, ast AST) (engines []StorageEngine, settings []
 	// settings properties as a CREATE TABLE, under table_properties (spec
 	// 2026-09-26 R4).
 	createBody, isCreateTable := root[NodeCreateTable].(map[string]any)
-	propsKey := "properties"
+	propsKeys := []string{"properties", "post_table_properties"}
 	if !isCreateTable {
 		createBody, isCreateTable = root[NodeCreateView].(map[string]any)
-		propsKey = "table_properties"
+		propsKeys = []string{"table_properties"}
 	}
 	if body := createBody; isCreateTable {
-		props, _ := body[propsKey].([]any)
+		var props []any
+		for _, key := range propsKeys {
+			list, _ := body[key].([]any)
+			props = append(props, list...)
+		}
 		for _, p := range props {
 			pm, ok := p.(map[string]any)
 			if !ok {
@@ -403,7 +407,11 @@ func CreateTableStorage(e Engine, ast AST) (engines []StorageEngine, settings []
 				engines = append(engines, StorageEngine{Name: name, ArgCount: argCount})
 			}
 			if setProp, ok := pm["settings_property"].(map[string]any); ok {
-				settings = append(settings, settingsPropertyKeys(setProp)...)
+				keys, kerr := settingsPropertyKeys(setProp)
+				if kerr != nil {
+					return nil, nil, false, kerr
+				}
+				settings = append(settings, keys...)
 			}
 		}
 		if len(engines) == 0 && len(settings) == 0 {
@@ -463,32 +471,24 @@ func decodeEngineProperty(property map[string]any) (name string, argCount int) {
 
 // settingsPropertyKeys reads every SETTINGS key from a CREATE TABLE
 // settings_property node: {"expressions":[{"eq":{"left":{"column":{"name":
-// {"name":"<key>"}}},"right":…}},…]}.
-func settingsPropertyKeys(property map[string]any) []string {
+// {"name":"<key>"}}},"right":…}},…]}. An item of any other shape is an error
+// (the caller seals it as UnsupportedStatement): a setting the policy cannot
+// name is never forwarded.
+func settingsPropertyKeys(property map[string]any) ([]string, error) {
 	exprs, _ := property["expressions"].([]any)
 	var out []string
 	for _, e := range exprs {
-		em, ok := e.(map[string]any)
-		if !ok {
-			continue
+		em, _ := e.(map[string]any)
+		eq, _ := em["eq"].(map[string]any)
+		left, _ := eq["left"].(map[string]any)
+		col, _ := left["column"].(map[string]any)
+		name := identName(col["name"])
+		if name == "" || col["table"] != nil {
+			return nil, fmt.Errorf("engine: undecodable SETTINGS item")
 		}
-		eq, ok := em["eq"].(map[string]any)
-		if !ok {
-			continue
-		}
-		left, ok := eq["left"].(map[string]any)
-		if !ok {
-			continue
-		}
-		col, ok := left["column"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if name := identName(col["name"]); name != "" {
-			out = append(out, name)
-		}
+		out = append(out, name)
 	}
-	return out
+	return out, nil
 }
 
 // modifySettingKeys extracts every setting key from the ALTER TABLE … MODIFY
@@ -1595,6 +1595,13 @@ func walkUpdateObjects(body map[string]any, parent readSourceScope, visitor read
 		}
 	}
 	return nil
+}
+
+// IsReadQuery reports whether ast is a SELECT or a set operation, in any
+// number of parentheses.
+func IsReadQuery(ast AST) bool {
+	var node any
+	return json.Unmarshal(ast, &node) == nil && cteBodyIsReadQuery(node)
 }
 
 // transparentReadQueryBody unwraps only grammar-transparent query wrappers.

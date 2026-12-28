@@ -465,11 +465,12 @@ func onlyComments(s string) bool {
 			}
 			s = s[i+1:]
 		case strings.HasPrefix(s, "/*"):
-			i := strings.Index(s, "*/")
-			if i < 0 || strings.Contains(s[2:i], "/*") {
+			// Past the opener: the `*/` of `/*/` is not a terminator.
+			body, rest, closed := strings.Cut(s[2:], "*/")
+			if !closed || strings.Contains(body, "/*") {
 				return false
 			}
-			s = s[i+2:]
+			s = rest
 		default:
 			return false
 		}

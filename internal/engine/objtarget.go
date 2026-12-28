@@ -343,17 +343,45 @@ func DescribeCallTargetIsLiteral(e Engine, sql string) bool {
 			if state == argSign || (state == argEmpty && i != open+1) {
 				return false // `f(-)`, `f(1,)`
 			}
-			for _, tk := range toks[i+1:] {
-				if tk.TokenType == "L_PAREN" {
-					return false
-				}
-			}
-			return true
+			return describeTailIsPlain(toks[i+1:])
 		default:
 			return false
 		}
 	}
 	return false // the call never closes
+}
+
+// describeTailIsPlain reports whether the tokens after a DESCRIBE target are
+// only `SETTINGS <list>`, `FORMAT <name>` and semicolons: the statement is
+// forwarded as written, so any other tail is text no check read.
+func describeTailIsPlain(toks []rawToken) bool {
+	for len(toks) > 0 {
+		switch {
+		case toks[0].TokenType == "SEMICOLON":
+			return onlySemicolons(toks)
+		case unquotedKeyword(toks[0], "FORMAT"):
+			// A format may be named by a word Polyglot lexes as a keyword
+			// (`Null`, `Values`).
+			if len(toks) < 2 || !rawTableNameTok(toks[1]) {
+				return false
+			}
+			toks = toks[2:]
+		case unquotedKeyword(toks[0], "SETTINGS"):
+			assignments, end, ok := parseSettingAssignments(toks, 1)
+			if !ok {
+				return false
+			}
+			for _, a := range assignments {
+				if !a.PlainValue {
+					return false
+				}
+			}
+			toks = toks[end:]
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // firstDotSegment returns s up to (not including) its first '.', or s
