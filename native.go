@@ -81,51 +81,11 @@ func finalize(resp *pb.RewriteSQLResponse, ast engine.AST, sql string, ec pb.Exi
 		// is a backstop. With the surface inactive the preflight owns it.
 		if !handlers.RejectSystemTablesOnSuccess(e, ast, sql, sel, resp) {
 			if engine.CheckRegenerated(e, sql, ast) == nil {
-				// Last, in dynamic mode: a call that reveals the shared
-				// deployment (the physical session database, the shared
-				// user, the host) is refused in both SI states, as
-				// rewriter-grpc refuses it after its other gates.
-				if sel.Mode != nameresolve.ModeDynamic {
+				// Last, in dynamic mode: a statement that reveals the shared
+				// deployment is refused in both SI states, as rewriter-grpc
+				// refuses it after its other gates.
+				if sel.Mode != nameresolve.ModeDynamic || !handlers.RejectDeploymentIdentity(e, ast, sql, resp) {
 					return
-				}
-				name, found, err := engine.FirstDeploymentIdentityName(e, ast, sql)
-				// Then the `_database` virtual column ClickHouse 26.8 adds
-				// (the physical database name), as rewriter-grpc refuses it
-				// after the identity calls.
-				column := false
-				if err == nil && !found {
-					column, err = engine.HasDeploymentIdentityColumn(ast)
-					// Then an Identifier query parameter outside a database
-					// or table position (T2 refused those): ClickHouse
-					// substitutes the identifier before analysis, so
-					// `SELECT {f:Identifier}` with f = session_user calls
-					// the function (measured on 26.8.37.168), and the
-					// request carries no parameter values to check.
-					param := false
-					if err == nil && !column {
-						param, err = engine.HasIdentifierParameter(ast)
-						// The parsed tree shows only a parameter named by an
-						// identifier; `{0:Identifier}` and `{a$b:Identifier}`
-						// are read from the statement's tokens.
-						param = param || engine.IdentifierParameterToken(e, sql)
-						if err == nil && !param {
-							return
-						}
-					}
-				}
-				// A refusal carries no rewrite maps (as rewriter-grpc's
-				// and rejectSystemTable's), so nothing of the partial
-				// rewrite leaks.
-				resp.Code = pb.RewriteCode_UnsupportedStatement
-				resp.Message = engine.UnsupportedStatementMessage
-				resp.TableRewrites = nil
-				resp.DatabaseRewrites = nil
-				resp.PrivilegesDeltas = nil
-				switch {
-				case found:
-					resp.Message = engine.FunctionNotAccessibleMessage(name)
-				case column:
-					resp.Message = engine.ColumnNotAccessibleMessage(engine.DeploymentIdentityColumnName())
 				}
 				resp.SqlAfterRewrite = sql
 			} else {

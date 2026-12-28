@@ -214,6 +214,12 @@ func passthroughOriginalDB(sql string, resp *pb.RewriteSQLResponse) (*pb.Rewrite
 func dispatchUse(e engine.Engine, ast engine.AST, sql string, info engine.DBLevelInfo, dyn *pb.RewriteTableDynamicArgs) (*pb.RewriteSQLResponse, bool, error) {
 	resp := newDBResp(pb.StatementType_STATEMENT_TYPE_USE)
 	origin := info.DB
+	if info.Trailing {
+		// The rewritten `USE <physical>` would drop the rest, and a
+		// passthrough would forward it unread.
+		rejectDBUnsupported(resp, engine.UnsupportedStatementMessage)
+		return resp, true, nil
+	}
 	if dyn == nil {
 		// No TableNameRewrite / dynamic_args in the request → passthrough.
 		return passthroughDB(e, ast, sql, resp)
@@ -244,11 +250,6 @@ func dispatchUse(e engine.Engine, ast engine.AST, sql string, info engine.DBLeve
 		return resp, true, nil
 	}
 	if physical != origin {
-		if info.Trailing {
-			// `USE <physical>` would drop the rest (mid-statement drop gate).
-			rejectDBUnsupported(resp, engine.UnsupportedStatementMessage)
-			return resp, true, nil
-		}
 		resp.SqlAfterRewrite = "USE " + physical
 		recordDatabaseRewrite(resp, origin, physical)
 		return resp, true, nil
