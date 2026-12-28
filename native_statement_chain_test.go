@@ -247,3 +247,38 @@ func deepBracketFree(n int) map[string]string {
 func containsFold(s, sub string) bool {
 	return strings.Contains(strings.ToLower(s), strings.ToLower(sub))
 }
+
+// Only a name that reads the option's alias is refused for a body the parser
+// read in part: a CTE of the statement's own shadows it.
+func TestPartialCTEBodyShadowedByStatementCTE(t *testing.T) {
+	svc := metadataService(t)
+	for mode, extra := range chainModes() {
+		opts := append([]*pb.RewriteOption{cteOption(map[string]string{"c": "SELECT a FROM db1.t ORDER BY a LIMIT 1 WITH TIES"})}, extra...)
+		for sql, ok := range map[string]bool{
+			"WITH c AS (SELECT 1 AS a) SELECT a FROM c":                      true,
+			"SELECT a FROM (WITH c AS (SELECT 1 AS a) SELECT a FROM c) AS s": true,
+			"SELECT 1 AS c":       true,
+			"SELECT a FROM db1.c": true,
+			"SELECT a FROM (WITH c AS (SELECT 1 AS a) SELECT a FROM c) AS s, c": false,
+			"SELECT a FROM c":                       false,
+			"SELECT 1 WHERE 1 IN (SELECT a FROM c)": false,
+			"SELECT 1 WHERE 1 IN c":                 false,
+			"SELECT 1 UNION ALL SELECT a FROM c":    false,
+		} {
+			resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: sql, Options: opts})
+			if got := resp.GetCode() == pb.RewriteCode_Success; got != ok {
+				t.Errorf("%s: %q: %v %s %q", mode, sql, resp.GetCode(), resp.GetMessage(), resp.GetSqlAfterRewrite())
+			}
+		}
+	}
+}
+
+func TestFailedCTEAliasesAreSortedOnRefusal(t *testing.T) {
+	resp := rewriteReq(t, metadataService(t), &pb.RewriteSQLRequest{Sql: "SELECT a FROM c", Options: []*pb.RewriteOption{
+		cteOption(map[string]string{"z": "SELECT 1 +"}),
+		cteOption(map[string]string{"c": "SELECT 1 AS a ORDER BY a LIMIT 1 WITH TIES"}),
+	}})
+	if got := strings.Join(resp.GetFailedCteAliases(), ","); resp.GetCode() != pb.RewriteCode_UnsupportedStatement || got != "c,z" {
+		t.Errorf("%v failed=%q", resp.GetCode(), got)
+	}
+}

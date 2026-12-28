@@ -83,7 +83,10 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 			body, whole, ok := parseCTEBody(e, cteMap[alias].GetSql())
 			if !ok || !whole {
 				resp.FailedCteAliases = append(resp.FailedCteAliases, alias)
-				partial[alias] = ok
+				sort.Strings(resp.FailedCteAliases) // across options, on every return path
+				if ok {
+					partial[alias] = true
+				}
 				continue
 			}
 			if !engine.IsReadQuery(body) {
@@ -100,14 +103,25 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 			return nil, nil, berr
 		}
 
+		// A partly read body is refused only where the option's alias is what the
+		// name reads: a CTE of the statement's own may shadow it.
+		if len(partial) > 0 {
+			tables, terr := engine.CollectSelectTables(ast)
+			if terr != nil {
+				return nil, nil, terr
+			}
+			for _, t := range tables {
+				if t.DB == "" && partial[t.Table] {
+					rejectUnsupported(resp, engine.UnsupportedStatementMessage)
+					resp.SqlAfterRewrite = ""
+					return ast, resp, nil
+				}
+			}
+		}
+
 		// Step 3: seed referenced set — only aliases that appear as bare refs.
 		referenced := map[string]bool{}
 		for _, name := range bareNames {
-			if partial[name] {
-				rejectUnsupported(resp, engine.UnsupportedStatementMessage)
-				resp.SqlAfterRewrite = ""
-				return ast, resp, nil
-			}
 			if _, ok := allBodies[name]; ok {
 				referenced[name] = true
 			}
@@ -138,7 +152,6 @@ func rewriteSelectCore(e engine.Engine, ast engine.AST, opts []*pb.RewriteOption
 			}
 		}
 	}
-	sort.Strings(resp.FailedCteAliases) // deterministic order
 
 	originals, err := engine.CollectSelectTables(ast)
 	if err != nil {
