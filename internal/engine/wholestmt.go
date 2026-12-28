@@ -145,9 +145,14 @@ func CheckParsedInFull(e Engine, sql string, ast AST) error {
 // statement of the chain, and no handler models more than the first. An alias
 // or a name spelled parallel may stand before a WITH modifier of its SELECT
 // (`… FROM parallel WITH TOTALS`, `ORDER BY parallel WITH FILL`); none of the
-// four modifier words starts a statement, so those are not chains.
+// four modifier words starts a statement, so those are not chains. Neither is
+// the target of an INSERT whose query starts with a WITH clause.
 func parallelWithStatement(toks []rawToken) int {
+	target := insertTargetName(toks)
 	for i := 0; i+1 < len(toks); i++ {
+		if i == target {
+			continue
+		}
 		if !unquotedKeyword(toks[i], "PARALLEL") || !unquotedKeyword(toks[i+1], "WITH") {
 			continue
 		}
@@ -157,6 +162,25 @@ func parallelWithStatement(toks []rawToken) int {
 		return i
 	}
 	return -1
+}
+
+// insertTargetName returns the index of the table's own name in `INSERT INTO
+// [TABLE] [db.]name`, or -1 when toks do not start that way.
+func insertTargetName(toks []rawToken) int {
+	i := 2
+	if len(toks) <= i || !unquotedKeyword(toks[0], "INSERT") || !unquotedKeyword(toks[1], "INTO") {
+		return -1
+	}
+	if unquotedKeyword(toks[i], "TABLE") && i+1 < len(toks) && rawTableNameTok(toks[i+1]) {
+		i++
+	}
+	if i+2 < len(toks) && toks[i+1].TokenType == "DOT" {
+		i += 2
+	}
+	if !rawTableNameTok(toks[i]) {
+		return -1
+	}
+	return i
 }
 
 // unquotedKeyword reports whether tok spells one of words outside a string

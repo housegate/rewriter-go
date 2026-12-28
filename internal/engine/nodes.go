@@ -1597,6 +1597,13 @@ func walkUpdateObjects(body map[string]any, parent readSourceScope, visitor read
 	return nil
 }
 
+// IsReadQuery reports whether ast is a SELECT or a set operation, in any
+// number of parentheses.
+func IsReadQuery(ast AST) bool {
+	var node any
+	return json.Unmarshal(ast, &node) == nil && cteBodyIsReadQuery(node)
+}
+
 // transparentReadQueryBody unwraps only grammar-transparent query wrappers.
 // It is shared by query traversal and CTE role classification.
 func transparentReadQueryBody(node any) (inner any, wrapper map[string]any, kind string, ok bool) {

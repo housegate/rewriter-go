@@ -7,22 +7,16 @@ import (
 )
 
 // parseCTEBody parses one CommonTableExprRewrite body. ok=false means the
-// text is not one statement (the alias is reported as failed); a body that is
-// a statement but not a query is a malformed option, answered by the caller.
-func parseCTEBody(e engine.Engine, sql string) (body engine.AST, isQuery, ok bool) {
+// text is not one statement (the alias is reported as failed). whole=false
+// means the parser accepted it but did not read all of it: ClickHouse may
+// accept the body, so a statement that references the alias is refused rather
+// than left to read a table of that name.
+func parseCTEBody(e engine.Engine, sql string) (body engine.AST, whole, ok bool) {
 	body, err := e.ParseOne(sql)
-	if err != nil || engine.CheckParsedInFull(e, sql, body) != nil {
-		return nil, false, false
-	}
-	kind, err := engine.NodeKind(body)
 	if err != nil {
 		return nil, false, false
 	}
-	switch kind {
-	case engine.NodeSelect, engine.NodeUnion, engine.NodeIntersect, engine.NodeExcept:
-		return body, true, true
-	}
-	return body, false, true
+	return body, engine.CheckParsedInFull(e, sql, body) == nil, true
 }
 
 // cteBodyNotQueryMessage is rewriter-grpc's text for a CommonTableExprRewrite

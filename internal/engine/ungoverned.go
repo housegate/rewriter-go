@@ -741,17 +741,17 @@ func opaqueInLiteralToken(tok rawToken) bool {
 }
 
 // opaqueActionSegments splits a token stream into its top-level
-// comma-separated ALTER actions (commas inside parentheses or brackets do not
-// split). An ALTER … UPDATE tail also splits between its assignments, which
-// every per-segment rule tolerates.
+// comma-separated ALTER actions (commas inside parentheses, brackets or a map
+// literal's braces do not split). An ALTER … UPDATE tail also splits between
+// its assignments, which every per-segment rule tolerates.
 func opaqueActionSegments(toks []rawToken) [][]rawToken {
 	var out [][]rawToken
 	depth, start := 0, 0
 	for i, tok := range toks {
 		switch tok.TokenType {
-		case "L_PAREN", "L_BRACKET":
+		case "L_PAREN", "L_BRACKET", "L_BRACE":
 			depth++
-		case "R_PAREN", "R_BRACKET":
+		case "R_PAREN", "R_BRACKET", "R_BRACE":
 			if depth > 0 {
 				depth--
 			}

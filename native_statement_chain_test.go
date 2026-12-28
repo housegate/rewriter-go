@@ -47,11 +47,14 @@ func TestStatementChainIsRefused(t *testing.T) {
 			"CREATE VIEW db1.v AS SELECT 1", "DROP TABLE db1.t", "TRUNCATE TABLE db1.t",
 			"INSERT INTO db1.t SELECT 1", "INSERT INTO db1.t VALUES (1)", "SELECT 1", "SELECT * FROM db1.t",
 			"SET max_threads = 1", "GRANT SELECT ON db1.t TO u",
+			"INSERT INTO parallel WITH 1 AS x SELECT x", "INSERT INTO db1.parallel SELECT 1", "INSERT INTO db1.parallel",
 		} {
 			for _, sep := range []string{second, "\n/* c */ parallel -- c\n with DROP TABLE other.victim"} {
-				resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: first + sep, Options: opts})
-				if resp.GetCode() == pb.RewriteCode_Success {
-					t.Errorf("%s: %q was forwarded as %q", mode, first+sep, resp.GetSqlAfterRewrite())
+				for _, refuse := range []bool{false, true} {
+					resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: first + sep, Options: opts, RefuseMetadataAccess: refuse})
+					if resp.GetCode() == pb.RewriteCode_Success {
+						t.Errorf("%s (refuse metadata access %v): %q was forwarded as %q", mode, refuse, first+sep, resp.GetSqlAfterRewrite())
+					}
 				}
 			}
 		}
@@ -71,6 +74,8 @@ func TestParallelNameIsNotAChain(t *testing.T) {
 		"RENAME TABLE db1.parallel TO db1.`with`",
 		"RENAME TABLE db1.a TO db1.b SETTINGS max_threads = 1;",
 		"USE db1", "USE db1;", "USE db2",
+		"INSERT INTO parallel WITH 1 AS x SELECT x", "INSERT INTO db1.parallel WITH 1 AS x SELECT x",
+		"INSERT INTO TABLE db1.parallel WITH 1 AS x SELECT x", "INSERT INTO TABLE parallel WITH 1 AS x SELECT x",
 		"DESCRIBE numbers(1)", "DESCRIBE numbers(1);", "DESCRIBE numbers(1) SETTINGS max_threads = 1", "DESCRIBE numbers(1) FORMAT TSV",
 		"DESCRIBE numbers(1) FORMAT Null", "DESCRIBE numbers(1) FORMAT Values", "DESCRIBE numbers(1) SETTINGS max_threads = 1 FORMAT `Null`;",
 	} {
@@ -90,6 +95,7 @@ func TestAlterUpdateCrossTableActionIsRefused(t *testing.T) {
 			"ATTACH PARTITION '1' FROM other.victim", "REPLACE PARTITION '1' FROM other.victim",
 			"ATTACH PART 'p' FROM other.victim", "MOVE PARTITION '1' TO TABLE other.victim",
 			"MOVE\n/* c */PARTITION '1' TO\tTABLE other.victim", "FETCH PARTITION '1' FROM '/clickhouse/x'",
+			"ATTACH PARTITION {'a': 1, 'b': 2} FROM other.victim", "REPLACE PARTITION {'a': 1, 'b': 2} FROM other.victim",
 		} {
 			for _, sql := range []string{
 				"ALTER TABLE db1.t UPDATE a = 1 WHERE 0, " + action,
@@ -160,7 +166,20 @@ func TestInjectedCTEBodyIsChecked(t *testing.T) {
 				t.Errorf("%s: body %q: failed aliases %v, want [c]", mode, body, got)
 			}
 		}
+		// Referenced, a body the parser read only in part refuses the statement:
+		// ClickHouse accepts the first one, and without the CTE the name would
+		// read a table.
+		for _, body := range []string{"SELECT 1 AS a ORDER BY a LIMIT 1 WITH TIES", "SELECT 1 DISTINCT DISTINCT"} {
+			for _, stmt := range []string{sql, "INSERT INTO db1.dst SELECT a FROM c"} {
+				resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: stmt, Options: append([]*pb.RewriteOption{cteOption(map[string]string{"c": body})}, opts...)})
+				if resp.GetCode() == pb.RewriteCode_Success || resp.GetSqlAfterRewrite() != stmt {
+					t.Errorf("%s: %q with body %q: %v %q", mode, stmt, body, resp.GetCode(), resp.GetSqlAfterRewrite())
+				}
+			}
+		}
 		for body, want := range map[string]string{
+			"(SELECT 1 AS a)":                                    "WITH c AS",
+			"((SELECT 1 AS a))":                                  "WITH c AS",
 			"SELECT a FROM db1.t":                                "phys1",
 			"SELECT 1 AS a UNION ALL SELECT 2":                   "UNION ALL",
 			"WITH d AS (SELECT 1 AS a) SELECT a FROM d":          "WITH d AS",
@@ -170,6 +189,25 @@ func TestInjectedCTEBodyIsChecked(t *testing.T) {
 			if resp.GetCode() != pb.RewriteCode_Success || !containsFold(resp.GetSqlAfterRewrite(), want) {
 				t.Errorf("%s: body %q: %v %s %q", mode, body, resp.GetCode(), resp.GetMessage(), resp.GetSqlAfterRewrite())
 			}
+		}
+	}
+}
+
+// A clause the storage-integrity rewrite cannot carry is refused in an injected
+// body as it is in the statement.
+func TestInjectedCTEBodyKeepsStorageIntegrityClauseRules(t *testing.T) {
+	svc := metadataService(t)
+	opts := []*pb.RewriteOption{
+		cteOption(map[string]string{"c": "SELECT a FROM db1.t PREWHERE 1", "d": "SELECT a FROM db1.t", "o": "SELECT a FROM db1.o PREWHERE 1"}),
+		tableRewriteDynamic(tablerefDynamic(true)),
+	}
+	for sql, ok := range map[string]bool{
+		"SELECT * FROM c": false, "INSERT INTO db1.o SELECT * FROM c": false,
+		"SELECT * FROM d": true, "SELECT * FROM o": true, "SELECT 1": true,
+	} {
+		resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: sql, Options: opts})
+		if (resp.GetCode() == pb.RewriteCode_Success) != ok {
+			t.Errorf("%q: %v %s %q", sql, resp.GetCode(), resp.GetMessage(), resp.GetSqlAfterRewrite())
 		}
 	}
 }
