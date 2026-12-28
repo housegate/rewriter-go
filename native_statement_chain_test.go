@@ -72,6 +72,7 @@ func TestParallelNameIsNotAChain(t *testing.T) {
 		"RENAME TABLE db1.a TO db1.b SETTINGS max_threads = 1;",
 		"USE db1", "USE db1;", "USE db2",
 		"DESCRIBE numbers(1)", "DESCRIBE numbers(1);", "DESCRIBE numbers(1) SETTINGS max_threads = 1", "DESCRIBE numbers(1) FORMAT TSV",
+		"DESCRIBE numbers(1) FORMAT Null", "DESCRIBE numbers(1) FORMAT Values", "DESCRIBE numbers(1) SETTINGS max_threads = 1 FORMAT `Null`;",
 	} {
 		resp := rewriteReq(t, svc, &pb.RewriteSQLRequest{Sql: sql, Options: chainModes()["dynamic"]})
 		if resp.GetCode() != pb.RewriteCode_Success {

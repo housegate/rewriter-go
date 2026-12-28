@@ -360,7 +360,9 @@ func describeTailIsPlain(toks []rawToken) bool {
 		case toks[0].TokenType == "SEMICOLON":
 			return onlySemicolons(toks)
 		case unquotedKeyword(toks[0], "FORMAT"):
-			if len(toks) < 2 || !isNameTok(toks[1].TokenType) {
+			// A format may be named by a word Polyglot lexes as a keyword
+			// (`Null`, `Values`).
+			if len(toks) < 2 || !rawTableNameTok(toks[1]) {
 				return false
 			}
 			toks = toks[2:]
